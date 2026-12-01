@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{scene::Scene, *};
+use ash::vk;
+use hyperspace_scene::spatial::Frame;
+
+fn eyes() -> [Eye; 2] {
+    std::array::from_fn(|i| Eye {
+        rotation: [0., 0., 0., 1.],
+        origin: [[-0.032, 0.032][i], 0., 0.],
+        fov: [-1., 1., 1., -1.],
+        panel_rotation: [0., 1., -1., 0.],
+        viewport: vk::Rect2D::default(),
+        first_index: 0,
+        index_count: 0,
+    })
+}
+fn island(curve: f32) -> Vec<Surface> {
+    let mut parent = Frame::new([0., 0., -5.], [1.6, 0.8], [1600., 800.], [5., 10., 2.]);
+    parent.curve = curve;
+    (0..2)
+        .flat_map(|row| {
+            (0..8).map(move |col| Surface {
+                frame: parent.curved_rect([col as f32 * 200., row as f32 * 400., 200., 400.], 0.),
+                texture: None,
+                island: Some(IslandPatch::new(7, true)),
+                coverage: hyperspace_scene::coverage::AlphaCoverage::default(),
+                corner_radius_px: 0.,
+                glass_edge: false,
+                tint: [1.; 4],
+            })
+        })
+        .collect()
+}
+#[test]
+fn adjacent_static_patches_fit_without_dropping_a_panel() {
+    for r in [0., 2.] {
+        let s = island(r);
+        let (visible, stats) = Scene::visible(&eyes(), &s);
+        let (_, textures) = Scene::pack(
+            &visible,
+            [[0., 0., 1., 1.]; MAX_SURFACES],
+            &AetherPreset::Qingkong.uniform(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.joined_static_patches, 15);
+        assert_eq!(stats.visible, 1);
+        assert!(textures.is_empty());
+    }
+}
+#[test]
+fn dynamic_or_seamed_geometry_keeps_its_own_surface() {
+    for r in [0., 2.] {
+        let s = island(r);
+        let a = s[0];
+        let b = s[1];
+        let mut detached = b;
+        detached.frame.position[2] += 0.001;
+        for b in [
+            Surface { island: None, ..b },
+            Surface {
+                island: Some(IslandPatch::new(8, true)),
+                ..b
+            },
+            Surface {
+                glass_edge: true,
+                ..b
+            },
+            Surface {
+                corner_radius_px: 2.,
+                ..b
+            },
+            Surface {
+                tint: [0.8; 4],
+                ..b
+            },
+            detached,
+        ] {
+            assert!(super::static_islands::join(a, b).is_none());
+        }
+        let dynamic: Vec<_> = s.iter().map(|s| Surface { island: None, ..*s }).collect();
+        assert!(
+            Scene::pack(
+                &dynamic,
+                [[0., 0., 1., 1.]; MAX_SURFACES],
+                &AetherPreset::Qingkong.uniform(),
+                None
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn coincident_colour_sources_keep_front_coverage_and_distinct_underlay() {
+    use ash::vk::Handle;
+    use hyperspace_scene::coverage::AlphaCoverage;
+
+    let mut front = island(0.)[0];
+    front.frame = Frame::new([0., 0., -1.], [1., 1.], [64., 64.], [0.; 3]);
+    front.texture = Some(Texture {
+        view: vk::ImageView::from_raw(1),
+        sampler: vk::Sampler::from_raw(3),
+    });
+    front.island = None;
+    let mut pixels = vec![255; 64 * 64 * 4];
+    for y in 24..40 {
+        pixels[(y * 64 + 24) * 4..(y * 64 + 40) * 4].fill(0);
+    }
+    front.coverage.update([64, 64], &pixels, &[[0, 0, 64, 64]]);
+    let back = Surface {
+        texture: Some(Texture {
+            view: vk::ImageView::from_raw(2),
+            sampler: vk::Sampler::from_raw(3),
+        }),
+        coverage: AlphaCoverage::default(),
+        ..front
+    };
+    let tinted = Surface {
+        tint: [0.5; 4],
+        ..front
+    };
+    let with_rim = Surface {
+        glass_edge: true,
+        ..front
+    };
+    let (visible, stats) =
+        Scene::visible(&eyes(), &[front, back, front, tinted, with_rim, with_rim]);
+    assert_eq!(stats.visible, 6);
+    assert_eq!(visible.len(), 6);
+    assert_eq!(visible[0].coverage.empty, [0x18000000, 0x18]);
+    assert!(visible[0].texture == front.texture && visible[1].texture == back.texture);
+    assert!(visible[2].texture == front.texture && visible[2].coverage == front.coverage);
+    assert_eq!(visible[3].tint, tinted.tint);
+    assert!(visible[4].glass_edge && visible[5].glass_edge);
+}
+
+#[test]
+fn visibility_is_stereo_conservative() {
+    let mut s = island(2.)[0];
+    s.frame.position = [20., 0., -5.];
+    let (_, stats) = Scene::visible(&eyes(), &[s]);
+    assert_eq!(stats.outside_both_eyes, 1);
+    s.frame.position = [0., 0., -5.];
+    let (_, stats) = Scene::visible(&eyes(), &[s]);
+    assert_eq!(stats.visible, 1);
+}
+
+#[test]
+fn optical_tiles_partition_odd_viewports_without_losing_a_ray_hit() {
+    // A visibly displaced red and blue calibration makes a green-only bin
+    // discard otherwise valid hits in the adjacent tile.
+    let vertices = [
+        [-1., -1., -0.1, 0., 0., 0., 0.1, 0.],
+        [-1., 1., -0.1, 1., 0., 1., 0.1, 1.],
+        [1., -1., 0.9, 0., 1., 0., 1.1, 0.],
+        [1., 1., 0.9, 1., 1., 1., 1.1, 1.],
+    ];
+    let mut packed = Vec::new();
+    let grid = OpticalGrid::new(
+        &vertices,
+        &[0, 1, 2, 3],
+        0,
+        4,
+        [0., 1., -1., 0.],
+        &mut packed,
+    )
+    .unwrap();
+    let mut eye = eyes()[0];
+    eye.origin = [0.; 3];
+    eye.viewport = vk::Rect2D {
+        offset: vk::Offset2D { x: 7, y: 9 },
+        extent: vk::Extent2D {
+            width: 65,
+            height: 63,
+        },
+    };
+    let mut surfaces = vec![];
+    for y in 0..4 {
+        for x in 0..4 {
+            let mut s = island(0.)[0];
+            s.frame = Frame::new(
+                [-0.75 + x as f32 / 2., 0.75 - y as f32 / 2., -1.],
+                [0.33, 0.33],
+                [64., 64.],
+                [0.; 3],
+            );
+            s.frame.curve = if x % 2 == 0 { 1. } else { 0. };
+            s.island = None;
+            surfaces.push(s);
+        }
+    }
+    let regions = grid.regions(&eye, &surfaces, true).unwrap();
+    assert!(regions.len() > 1);
+    let mut ownership = vec![0u8; 65 * 63];
+    for r in regions {
+        assert!(r.surfaces.len() <= MAX_SURFACES);
+        let left = (r.scissor.offset.x - 7) as usize;
+        let top = (r.scissor.offset.y - 9) as usize;
+        for y in top..top + r.scissor.extent.height as usize {
+            for x in left..left + r.scissor.extent.width as usize {
+                ownership[y * 65 + x] += 1;
+                for offset in [-0.1, 0., 0.1] {
+                    let dir = [
+                        2. * ((y as f32 + 0.5) / 63. + offset) - 1.,
+                        2. * (x as f32 + 0.5) / 65. - 1.,
+                        -1.,
+                    ];
+                    for s in &surfaces {
+                        if s.frame
+                            .project(eye.origin, dir)
+                            .is_some_and(|(p, _)| s.frame.inside(p))
+                        {
+                            let index = r
+                                .surfaces
+                                .iter()
+                                .position(|other| other.frame == s.frame)
+                                .expect("tile culled a visible pixel");
+                            let [left, top, right, bottom] = r.bounds[index];
+                            let [l, r, u, d] = eye.fov;
+                            let gx = (dir[0] - l) / (r - l);
+                            let gy = (dir[1] - u) / (d - u);
+                            assert!(
+                                (left..=right).contains(&gx) && (top..=bottom).contains(&gy),
+                                "per-eye surface box culled a visible pixel"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(ownership.into_iter().all(|n| n == 1));
+    let mut overlapping = vec![surfaces[5]; MAX_SURFACES + 1];
+    for (i, s) in overlapping.iter_mut().enumerate() {
+        s.frame.position[2] -= i as f32 * 0.001;
+    }
+    assert!(grid.regions(&eye, &overlapping, true).is_err());
+    let ordered = grid.regions(&eye, &overlapping, false).unwrap();
+    assert!(ordered.iter().all(|region| region.ordered));
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|region| region.surfaces.len())
+            .sum::<usize>(),
+        overlapping.len()
+    );
+    let depths = ordered
+        .iter()
+        .flat_map(|region| {
+            region
+                .surfaces
+                .iter()
+                .rev()
+                .map(|surface| surface.frame.position[2])
+        })
+        .collect::<Vec<_>>();
+    assert!(depths.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn moving_members_and_stationary_union_share_the_same_optical_frame() {
+    for curve in [0., 2.] {
+        let stationary = island(curve);
+        let (union, _) = Scene::visible(&eyes(), &stationary);
+        let mut moving = stationary;
+        moving[8].island = Some(IslandPatch::new(7, false));
+        let (members, stats) = Scene::visible(&eyes(), &moving);
+        assert_eq!(stats.joined_static_patches, 0);
+        assert_eq!(members.len(), 16);
+        for (i, member) in members.iter().enumerate() {
+            let u = (i % 8) as f32 / 8.;
+            let v = (i / 8) as f32 / 2.;
+            assert_eq!(member.frame, union[0].frame);
+            assert_eq!(member.island.unwrap().uv, [u, v, u + 0.125, v + 0.5]);
+        }
+    }
+}
+
+// Produces production Scene blocks for the panel readback test. The harness
+// binds the two real sampled images at the descriptor indices returned by pack.
+#[test]
+#[ignore = "requires LUMEN_ISLAND_FIXTURES output directory for calibrated panel readback"]
+fn export_island_readback_scenes() -> anyhow::Result<()> {
+    use ash::vk::Handle;
+    use std::path::PathBuf;
+    let out = PathBuf::from(
+        std::env::var_os("LUMEN_ISLAND_FIXTURES")
+            .ok_or_else(|| anyhow::anyhow!("set the island fixture output directory"))?,
+    );
+    let mut theme = AetherPreset::Qingkong.uniform();
+    theme.glass = [0.8, 0.25, 0.45, 0.68];
+    for (kind, curve) in [("plane", 0.), ("cylinder", 3.)] {
+        for (location, x) in [("center", 0.), ("edge", 3.5)] {
+            let frame =
+                |cx, z, w, h| Frame::new([cx, 0., z], [w, h], [w * 128., h * 128.], [0.; 3]);
+            let mut parent = frame(x, -5., 2., 1.);
+            parent.curve = curve;
+            let bare = Surface {
+                frame: parent,
+                texture: None,
+                island: None,
+                corner_radius_px: 0.,
+                glass_edge: false,
+                tint: [1.; 4],
+                coverage: Default::default(),
+            };
+            let window = |frame, descriptor| Surface {
+                frame,
+                texture: Some(Texture {
+                    view: vk::ImageView::from_raw(descriptor),
+                    sampler: vk::Sampler::from_raw(1),
+                }),
+                ..bare
+            };
+            let front = Surface {
+                corner_radius_px: 8.,
+                glass_edge: true,
+                ..window(frame(x - 0.15, -4., 1.2, 0.42), 1)
+            };
+            let back = window(frame(x, -6., 8., 4.), 2);
+            for (joint, rects) in [
+                ("horizontal", [[0., 0., 128., 128.], [128., 0., 128., 128.]]),
+                ("vertical", [[0., 0., 256., 64.], [0., 64., 256., 64.]]),
+            ] {
+                for (state, frozen) in [("split", false), ("merged", true)] {
+                    let [a, b] = rects.map(|rect| Surface {
+                        frame: parent.curved_rect(rect, 0.),
+                        island: Some(IslandPatch::new(7, frozen)),
+                        ..bare
+                    });
+                    let (surfaces, stats) = Scene::visible(&eyes(), &[front, a, b, back]);
+                    assert_eq!(stats.visible, if frozen { 3 } else { 4 });
+                    let separate = if frozen {
+                        vec![
+                            front,
+                            Surface {
+                                island: None,
+                                ..surfaces[1]
+                            },
+                            back,
+                        ]
+                    } else {
+                        vec![
+                            front,
+                            Surface { island: None, ..a },
+                            Surface { island: None, ..b },
+                            back,
+                        ]
+                    };
+                    for (suffix, geometry) in [("", surfaces), ("-source-frames", separate)] {
+                        let (block, images) =
+                            Scene::pack(&geometry, [[0., 0., 1., 1.]; MAX_SURFACES], &theme, None)?;
+                        assert_eq!(images.len(), 2);
+                        assert_eq!(images[0].view.as_raw(), 1);
+                        assert_eq!(images[1].view.as_raw(), 2);
+                        std::fs::write(
+                            out.join(format!("{kind}-{location}-{joint}-{state}{suffix}.bin")),
+                            unsafe { crate::bytes(std::slice::from_ref(&block)) },
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cropped_stereo_eye_has_one_writer_per_pixel_even_at_its_edges() {
+    let rect = |x, y, width, height| ash::vk::Rect2D {
+        offset: ash::vk::Offset2D { x, y },
+        extent: ash::vk::Extent2D { width, height },
+    };
+    let eye = rect(3, 9, 7, 5);
+    for x in 3..10 {
+        for y in 9..14 {
+            for w in 1..=(10 - x) as u32 {
+                for h in 1..=(14 - y) as u32 {
+                    let window = rect(x, y, w, h);
+                    for along_x in [false, true] {
+                        let mut hits = [[0; 7]; 5];
+                        for scissor in std::iter::once(window)
+                            .chain(crate::outside_window(eye, window, along_x))
+                        {
+                            for sy in
+                                scissor.offset.y..scissor.offset.y + scissor.extent.height as i32
+                            {
+                                for sx in
+                                    scissor.offset.x..scissor.offset.x + scissor.extent.width as i32
+                                {
+                                    hits[(sy - 9) as usize][(sx - 3) as usize] += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(hits, [[1; 7]; 5]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cropped_native_rows_cover_every_raster_sample_for_each_panel_rotation() {
+    use ash::vk::{Extent2D, Offset2D, Rect2D};
+    let heights = [-1., -0.9, -0.4, 0.25, 0.8, 1.];
+    let vertices: Vec<_> = heights
+        .iter()
+        .flat_map(|&y| [-1., 1.].map(|x| [x, y, 0., 0., 0., 0., 0., 0.]))
+        .collect();
+    let native: Vec<_> = (0..5)
+        .flat_map(|r| [0, 0, 2, 1, 3, 3].map(|v| r * 2 + v))
+        .collect();
+    let mut packed = vec![0; 10];
+    let rows = crate::optical_indices::pack_panel_strip(&vertices, &native, &mut packed).unwrap();
+    let viewport = Rect2D {
+        offset: Offset2D { x: 3, y: 9 },
+        extent: Extent2D {
+            width: 53,
+            height: 61,
+        },
+    };
+    for rot in [
+        [1., 0., 0., 1.],
+        [-1., 0., 0., -1.],
+        [0., 1., -1., 0.],
+        [0., -1., 1., 0.],
+    ] {
+        let eye = crate::Eye {
+            rotation: [0., 0., 0., 1.],
+            origin: [0.; 3],
+            fov: [-1., 1., 1., -1.],
+            panel_rotation: rot,
+            viewport,
+            first_index: 0,
+            index_count: native.len() as u32,
+        };
+        let horizontal = rot[2] != 0.;
+        let (length, sign) = if horizontal {
+            (53, rot[2])
+        } else {
+            (61, rot[3])
+        };
+        for pixel in 0..length {
+            let mut rect = viewport;
+            if horizontal {
+                rect.offset.x += pixel;
+                rect.extent.width = 1;
+            } else {
+                rect.offset.y += pixel;
+                rect.extent.height = 1;
+            }
+            let sample = sign * (2. * (pixel as f32 + 0.5) / length as f32 - 1.);
+            let (first, count) = rows.scissor(&eye, rect);
+            for (i, h) in heights.windows(2).enumerate() {
+                if h[0] <= sample && sample <= h[1] {
+                    let start = 10 + 6 * i as u32;
+                    assert!(first <= start && start + 6 <= first + count);
+                }
+            }
+            assert!(count < rows.full().1);
+        }
+    }
+}

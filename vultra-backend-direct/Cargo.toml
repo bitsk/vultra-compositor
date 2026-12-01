@@ -1,0 +1,13 @@
+[package]
+name = "vultra-backend-direct"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+hyperspace-scene = { path = "../../hyperspace-wm/hyperspace-scene" }
+vultra-gpu = { path = "../vultra-gpu" }
+vultra-compositor = { path = "../vultra-compositor" }
+libloading = "=0.8.9"

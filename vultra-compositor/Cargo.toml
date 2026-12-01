@@ -1,0 +1,23 @@
+[package]
+name = "vultra-compositor"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+build = "../compile-shaders.rs"
+
+[features]
+input-avatars = ["dep:xr-input-avatars"]
+
+[dependencies]
+xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
+vultra-gpu = { path = "../vultra-gpu" }
+xr-input-avatars = { path = "../../xr-input-avatars", optional = true }
+hyperspace-scene = { path = "../../hyperspace-wm/hyperspace-scene" }
+libc = "0.2"
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+openxr = "=0.22.0"
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

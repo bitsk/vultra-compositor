@@ -1,0 +1,1067 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Screen-space bins are built from the native mesh, including optical warp and rotation.
+//! Each tile retains precisely the native triangles touching its guarded pixel bounds.
+use crate::optical_indices::{OpticalIndices, append_run};
+use crate::{Eye, MAX_SURFACES, Surface};
+use anyhow::{Result, ensure};
+use ash::vk;
+use hyperspace_scene::spatial::{Frame, add, cross, dot, scale, sub};
+
+const CELLS: usize = 64;
+const FOOTPRINT_LEVEL: usize = 4;
+// Conservative coverage at bin boundaries, including raster subpixel snapping.
+const BIN_GUARD: f32 = 1.0 / 16.0;
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds {
+    lo: [f32; 2],
+    hi: [f32; 2],
+}
+impl Bounds {
+    fn empty() -> Self {
+        Self {
+            lo: [f32::INFINITY; 2],
+            hi: [f32::NEG_INFINITY; 2],
+        }
+    }
+    fn point(&mut self, uv: [f32; 2]) {
+        for i in 0..2 {
+            self.lo[i] = self.lo[i].min(uv[i]);
+            self.hi[i] = self.hi[i].max(uv[i]);
+        }
+    }
+    fn shader_bounds(self) -> [f32; 4] {
+        // The shader reconstructs a world-space ray independently of the CPU
+        // projection. Use the same outward margin as the optical tile test.
+        [
+            self.lo[0] - 1e-5,
+            self.lo[1] - 1e-5,
+            self.hi[0] + 1e-5,
+            self.hi[1] + 1e-5,
+        ]
+    }
+    fn includes(&self, b: &Self) -> bool {
+        (0..2).all(|i| self.lo[i] <= b.hi[i] + 1e-5 && self.hi[i] >= b.lo[i] - 1e-5)
+    }
+}
+struct Projection {
+    uv: Bounds,
+    depth: [f32; 2],
+    // Eye-relative plane constant and eye-space normal.
+    plane: Option<(f32, [f32; 3])>,
+}
+
+pub(crate) fn eye_space(eye: &Eye, v: [f32; 3]) -> [f32; 3] {
+    let q = eye.rotation;
+    let inv = [-q[0], -q[1], -q[2]];
+    let t = cross(inv, v);
+    add(v, scale(add(cross(inv, t), scale(t, q[3])), 2.))
+}
+
+fn projected(eye: &Eye, f: Frame) -> Projection {
+    // Enclose the complete arc (including its frontward bulge) in a local box.
+    // Perspective extrema of a convex box in front of the eye occur at its corners.
+    let (half_x, depth) = if f.curve == 0. {
+        (f.size[0] / 2., 0.)
+    } else {
+        let arc = (f.size[0] / (2. * f.curve)).min(std::f32::consts::PI);
+        (
+            f.curve * arc.min(std::f32::consts::FRAC_PI_2).sin(),
+            f.curve * (1. - arc.cos()),
+        )
+    };
+    let mut depth_range = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut bounds = Bounds::empty();
+    let mut front = false;
+    let mut behind = false;
+    for z in [0., depth] {
+        for y in [-0.5, 0.5] {
+            for x in [-half_x, half_x] {
+                let v = add(
+                    sub(f.position, eye.origin),
+                    add(
+                        scale(f.normal(), z),
+                        add(scale(f.right, x), scale(f.down, y * f.size[1])),
+                    ),
+                );
+                let local = eye_space(eye, v);
+                depth_range[0] = depth_range[0].min(-local[2]);
+                depth_range[1] = depth_range[1].max(-local[2]);
+                if local[2] >= 0. {
+                    behind = true;
+                    continue;
+                }
+                front = true;
+                let [l, r, u, d] = eye.fov;
+                bounds.point([
+                    (local[0] / -local[2] - l) / (r - l),
+                    (local[1] / -local[2] - u) / (d - u),
+                ]);
+            }
+        }
+    }
+    if behind && front {
+        bounds = Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        };
+    }
+    let plane = (f.curve == 0.).then(|| {
+        (
+            dot(sub(f.position, eye.origin), f.normal()),
+            eye_space(eye, f.normal()),
+        )
+    });
+    Projection {
+        uv: bounds,
+        depth: depth_range,
+        plane,
+    }
+}
+
+/// Signed support of the finite arc (or rectangle) along a world-space axis.
+fn support(f: Frame, origin: [f32; 3], axis: [f32; 3]) -> [f32; 2] {
+    let mid = dot(sub(f.position, origin), axis);
+    let vertical = 0.5 * f.size[1] * dot(f.down, axis).abs();
+    let x = dot(f.right, axis);
+    if f.curve == 0. {
+        let extent = vertical + 0.5 * f.size[0] * x.abs();
+        return [mid - extent, mid + extent];
+    }
+    let z = dot(f.normal(), axis);
+    let half = (0.5 * f.size[0] / f.curve).min(std::f32::consts::FRAC_PI_2);
+    let value = |a: f32| mid + f.curve * (x * a.sin() + z * (1. - a.cos()));
+    let a = value(-half);
+    let b = value(half);
+    let mut lo = a.min(b);
+    let mut hi = a.max(b);
+    // Both stationary directions of x*sin(theta) - z*cos(theta).
+    for angle in [x.atan2(-z), (-x).atan2(z)] {
+        if angle.abs() < half {
+            let v = value(angle);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    [lo - vertical, hi + vertical]
+}
+
+/// Prove order by a separating plane, or by containment inside the convex
+/// volume of a cylinder containing the eye. An ambiguous pair retains its
+/// per-ray depth comparison, including a viewer outside concentric cylinders.
+fn before_surface(eye: &Eye, first: Frame, second: Frame, eps: f32) -> bool {
+    if second.curve == 0. {
+        let n = second.normal();
+        let side = dot(sub(eye.origin, second.position), n);
+        let range = support(first, second.position, n);
+        return (side > eps && range[0] > eps) || (side < -eps && range[1] < -eps);
+    }
+    if first.curve == 0. {
+        let n = first.normal();
+        let side = dot(sub(eye.origin, first.position), n);
+        let range = support(second, first.position, n);
+        if (side > eps && range[1] < -eps) || (side < -eps && range[0] > eps) {
+            return true;
+        }
+    }
+    let axis = second.down;
+    let center = add(second.position, scale(second.normal(), second.curve));
+    let radial = |v| {
+        let p = cross(axis, v);
+        dot(p, p).sqrt()
+    };
+    if radial(sub(eye.origin, center)) + eps >= second.curve {
+        return false;
+    }
+    if first.curve > 0. {
+        let c = add(first.position, scale(first.normal(), first.curve));
+        let radius =
+            radial(sub(c, center)) + first.curve + 0.5 * first.size[1] * radial(first.down);
+        if radius + eps < second.curve {
+            return true;
+        }
+    }
+    // The radial support rectangle also proves containment for a planar
+    // window or a short arc whose supporting infinite cylinders intersect.
+    let radius_bound = |v| {
+        let [lo, hi] = support(first, center, v);
+        lo.abs().max(hi.abs())
+    };
+    radius_bound(second.right).hypot(radius_bound(second.normal())) + eps < second.curve
+}
+
+enum Overlap {
+    Disjoint,
+    Ordered { a_nearer: bool },
+    Crossing,
+}
+
+fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Surface)) -> Overlap {
+    let (a, sa) = a;
+    let (b, sb) = b;
+    if sa.island.zip(sb.island).is_some_and(|(a, b)| {
+        a.id == b.id
+            && (a.uv[2] <= b.uv[0]
+                || b.uv[2] <= a.uv[0]
+                || a.uv[3] <= b.uv[1]
+                || b.uv[3] <= a.uv[1])
+    }) {
+        return Overlap::Disjoint;
+    }
+    let [al, at, ar, ab] = a.uv.shader_bounds();
+    let [bl, bt, br, bb] = b.uv.shader_bounds();
+    let left = al.max(bl).max(uv.lo[0]);
+    let right = ar.min(br).min(uv.hi[0]);
+    let top = at.max(bt).max(uv.lo[1]);
+    let bottom = ab.min(bb).min(uv.hi[1]);
+    // Only the conservative footprint where both surfaces can hit constrains order.
+    if left > right || top > bottom {
+        return Overlap::Disjoint;
+    }
+    let eps = 2e-5 * (1. + a.depth[1].abs() + b.depth[1].abs());
+    if a.depth[1] + eps < b.depth[0] || (a.plane.is_some() && a.plane == b.plane) {
+        return Overlap::Ordered { a_nearer: true };
+    }
+    if b.depth[1] + eps < a.depth[0] {
+        return Overlap::Ordered { a_nearer: false };
+    }
+    let (Some((pa, na)), Some((pb, nb))) = (a.plane, b.plane) else {
+        let fa = sa.bounds_frame();
+        let fb = sb.bounds_frame();
+        if sa.frame == sb.frame || before_surface(eye, fa, fb, eps) {
+            return Overlap::Ordered { a_nearer: true };
+        }
+        if before_surface(eye, fb, fa, eps) {
+            return Overlap::Ordered { a_nearer: false };
+        }
+        if (fa.curve == 0.) != (fb.curve == 0.) {
+            // Restrict the signed plane support to the arc strips whose
+            // projections actually enter the common ray cone. A change of sign
+            // in an unobservable end of the arc cannot reverse painter order.
+            let (arc, plane) = if fa.curve > 0. { (fa, fb) } else { (fb, fa) };
+            let cone = Bounds {
+                lo: [left, top],
+                hi: [right, bottom],
+            };
+            let mut relation = None;
+            for i in 0..8 {
+                let width = arc.logical[0] / 8.;
+                let patch = arc.curved_rect([i as f32 * width, 0., width, arc.logical[1]], 0.);
+                if !projected(eye, patch).uv.includes(&cone) {
+                    continue;
+                }
+                let arc_first = if before_surface(eye, patch, plane, eps) {
+                    true
+                } else if before_surface(eye, plane, patch, eps) {
+                    false
+                } else {
+                    return Overlap::Crossing;
+                };
+                if relation.is_some_and(|previous| previous != arc_first) {
+                    return Overlap::Crossing;
+                }
+                relation = Some(arc_first);
+            }
+            return match relation {
+                Some(first) => Overlap::Ordered {
+                    a_nearer: first == (fa.curve > 0.),
+                },
+                None => Overlap::Disjoint,
+            };
+        }
+        return Overlap::Crossing;
+    };
+    // For positive hits the sign of (t_a - t_b) follows a linear function of
+    // the ray. Its extrema are at the overlapping optical rectangle's corners.
+    let delta = scale(sub(scale(nb, pa), scale(na, pb)), (pa * pb).signum());
+    let [l, r, u, d] = eye.fov;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut largest_ray = 1.0f32;
+    for x in [left, right].map(|x| l + (r - l) * x) {
+        for y in [top, bottom].map(|y| u + (d - u) * y) {
+            let v = dot(delta, [x, y, -1.]);
+            min = min.min(v);
+            max = max.max(v);
+            largest_ray = largest_ray.max(x.abs() + y.abs() + 1.);
+        }
+    }
+    let numerical_margin = eps * largest_ray;
+    if max < -numerical_margin {
+        Overlap::Ordered { a_nearer: true }
+    } else if min > numerical_margin {
+        Overlap::Ordered { a_nearer: false }
+    } else {
+        Overlap::Crossing
+    }
+}
+
+fn depth_groups(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) -> Vec<Vec<usize>> {
+    // Edges run from nearer to farther. Crossing pairs require both edges.
+    // The two DFS passes yield strongly connected components in painter order
+    // (near to far). Only a component with a cycle needs per-fragment ranks.
+    let n = candidates.len();
+    let mut forward = vec![Vec::new(); n];
+    let mut reverse = vec![Vec::new(); n];
+    let mut edge = |near: usize, far: usize| {
+        forward[near].push(far);
+        reverse[far].push(near);
+    };
+    for j in 0..n {
+        for i in 0..j {
+            match overlap(eye, uv, candidates[i], candidates[j]) {
+                Overlap::Disjoint => {}
+                Overlap::Ordered { a_nearer: true } => edge(i, j),
+                Overlap::Ordered { a_nearer: false } => edge(j, i),
+                Overlap::Crossing => {
+                    edge(i, j);
+                    edge(j, i);
+                }
+            }
+        }
+    }
+    fn finish(i: usize, graph: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[i], true) {
+            return;
+        }
+        for &next in &graph[i] {
+            finish(next, graph, seen, order);
+        }
+        order.push(i);
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for i in 0..n {
+        finish(i, &forward, &mut seen, &mut order);
+    }
+    seen.fill(false);
+    let mut groups = Vec::new();
+    for i in order.into_iter().rev() {
+        if !seen[i] {
+            let mut group = Vec::new();
+            finish(i, &reverse, &mut seen, &mut group);
+            // Input order remains the deterministic equal-depth tie breaker.
+            group.sort_unstable();
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+fn depth_order(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) -> Option<Vec<usize>> {
+    depth_groups(eye, uv, candidates)
+        .into_iter()
+        .map(|group| match group.as_slice() {
+            [i] => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Tile {
+    uv: Bounds,
+    start: u32,
+    end: u32,
+}
+impl Tile {
+    fn empty() -> Self {
+        Self {
+            uv: Bounds::empty(),
+            start: u32::MAX,
+            end: 0,
+        }
+    }
+    fn extend(&mut self, b: Tile) {
+        if b.end == 0 {
+            return;
+        }
+        self.start = self.start.min(b.start);
+        self.end = self.end.max(b.end);
+        self.uv.point(b.uv.lo);
+        self.uv.point(b.uv.hi);
+    }
+}
+pub struct OpticalGrid {
+    levels: Vec<Vec<Tile>>,
+    strip_spans: Vec<Vec<(u32, u32)>>,
+}
+#[derive(Clone)]
+pub struct OpticalRegion {
+    pub ordered: bool,
+    pub first: u32,
+    pub count: u32,
+    pub scissor: vk::Rect2D,
+    pub surfaces: Vec<Surface>,
+    pub(crate) bounds: [[f32; 4]; MAX_SURFACES],
+}
+type Vertex = [f32; 8]; // panel xy, followed by red, green and blue optical UV
+
+fn clip(poly: &[Vertex], axis: usize, limit: f32, sign: f32, out: &mut Vec<Vertex>) {
+    out.clear();
+    if poly.is_empty() {
+        return;
+    }
+    let mut prev = poly[poly.len() - 1];
+    let mut pd = (prev[axis] - limit) * sign;
+    for &next in poly {
+        let nd = (next[axis] - limit) * sign;
+        if (pd >= 0.) != (nd >= 0.) {
+            let t = pd / (pd - nd);
+            out.push(std::array::from_fn(|i| prev[i] + (next[i] - prev[i]) * t));
+        }
+        if nd >= 0. {
+            out.push(next)
+        }
+        prev = next;
+        pd = nd;
+    }
+}
+
+impl OpticalGrid {
+    pub fn calibrate(
+        vertices: &[[f32; 8]],
+        indices: &[u32],
+        optics: [(u32, u32, [f32; 4]); 2],
+    ) -> Result<([Self; 2], Vec<u32>)> {
+        let mesh = OpticalIndices::trim(
+            vertices,
+            indices,
+            optics.map(|(first, count, _)| (first, count)),
+        )?;
+        let ranges = mesh.ranges;
+        let mut packed = Vec::new();
+        let mut grid = |i: usize| {
+            OpticalGrid::new(
+                vertices,
+                &mesh.indices,
+                ranges[i].0,
+                ranges[i].1,
+                optics[i].2,
+                &mut packed,
+            )
+        };
+        let grids = [grid(0)?, grid(1)?];
+        eprintln!(
+            "DIRECT_OPTICAL_MESH skipped_triangles={:?} driver_indices={} draw_indices={}",
+            mesh.skipped_triangles,
+            indices.len(),
+            mesh.indices.len()
+        );
+        Ok((grids, packed))
+    }
+
+    pub(crate) fn new(
+        vertices: &[[f32; 8]],
+        indices: &[u32],
+        first: u32,
+        count: u32,
+        rotation: [f32; 4],
+        packed: &mut Vec<u32>,
+    ) -> Result<Self> {
+        ensure!(
+            count >= 3 && u64::from(first) + u64::from(count) <= indices.len() as u64,
+            "invalid native eye strip range"
+        );
+        let strip = &indices[first as usize..first as usize + count as usize];
+        let side = CELLS as f32;
+        let mut leaves = vec![Tile::empty(); CELLS * CELLS];
+        // For each quadtree node accumulate triangle runs in native strip order.
+        // A triangle visiting multiple children is recorded only once per ancestor.
+        let mut runs: Vec<Vec<Vec<std::ops::Range<usize>>>> = (0..CELLS.ilog2())
+            .map(|level| vec![Vec::new(); (CELLS >> level).pow(2)])
+            .collect();
+        let (mut a, mut b) = (Vec::with_capacity(8), Vec::with_capacity(8));
+        for (k, tri) in strip.windows(3).enumerate() {
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                continue;
+            }
+            let p: [Vertex; 3] = std::array::from_fn(|i| {
+                let v = vertices[tri[i] as usize];
+                [
+                    (1. + rotation[0] * v[0] + rotation[2] * v[1]) * 0.5 * side,
+                    (1. + rotation[1] * v[0] + rotation[3] * v[1]) * 0.5 * side,
+                    v[2],
+                    v[3],
+                    v[4],
+                    v[5],
+                    v[6],
+                    v[7],
+                ]
+            });
+            let span = |i: usize| {
+                let min = p.iter().map(|v| v[i]).fold(f32::INFINITY, f32::min);
+                let max = p.iter().map(|v| v[i]).fold(f32::NEG_INFINITY, f32::max);
+                ((min - BIN_GUARD).floor().max(0.) as usize)
+                    ..((max + BIN_GUARD).ceil().min(side) as usize)
+            };
+            for y in span(1) {
+                for x in span(0) {
+                    a.clear();
+                    a.extend(p);
+                    clip(&a, 0, x as f32 - BIN_GUARD, 1., &mut b);
+                    clip(&b, 0, (x + 1) as f32 + BIN_GUARD, -1., &mut a);
+                    clip(&a, 1, y as f32 - BIN_GUARD, 1., &mut b);
+                    clip(&b, 1, (y + 1) as f32 + BIN_GUARD, -1., &mut a);
+                    if a.is_empty() {
+                        continue;
+                    }
+                    let t = &mut leaves[y * CELLS + x];
+                    t.start = t.start.min(first + k as u32);
+                    t.end = t.end.max(first + k as u32 + 3);
+                    for (level, nodes) in runs.iter_mut().enumerate() {
+                        let node = &mut nodes[(y >> level) * (CELLS >> level) + (x >> level)];
+                        match node.last_mut() {
+                            Some(run) if k <= run.end => run.end = k + 1,
+                            _ => node.push(k..k + 1),
+                        }
+                    }
+                    for p in &a {
+                        for channel in [2, 4, 6] {
+                            t.uv.point([p[channel], p[channel + 1]]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut levels = vec![leaves];
+        let mut side = CELLS;
+        while side > 1 {
+            let n = side / 2;
+            let mut parent = vec![Tile::empty(); n * n];
+            let children = &levels[levels.len() - 1];
+            for y in 0..side {
+                for x in 0..side {
+                    parent[(y / 2) * n + x / 2].extend(children[y * side + x]);
+                }
+            }
+            levels.push(parent);
+            side = n;
+        }
+        let strip_spans = levels
+            .iter()
+            .rev()
+            .map(|level| {
+                level
+                    .iter()
+                    .map(|t| {
+                        if t.end == 0 {
+                            (0, 0)
+                        } else {
+                            (t.start - first, t.end - first)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for (tiles, runs) in levels.iter_mut().zip(runs) {
+            for (tile, runs) in tiles.iter_mut().zip(runs) {
+                if runs.is_empty() {
+                    continue;
+                }
+                let base = packed.len();
+                for run in runs {
+                    append_run(packed, base, strip, run.start, run.end - 1);
+                }
+                tile.start = u32::try_from(base)?;
+                tile.end = u32::try_from(packed.len())?;
+            }
+        }
+        let root = &mut levels[CELLS.ilog2() as usize][0];
+        root.start = u32::try_from(packed.len())?;
+        packed.extend_from_slice(strip);
+        root.end = u32::try_from(packed.len())?;
+        levels.reverse();
+        Ok(Self {
+            levels,
+            strip_spans,
+        })
+    }
+
+    /// Conservative panel scissor and the shorter of its enclosing optical
+    /// quadtree strip and contiguous native strip (including chromatic edges).
+    pub fn surface_mesh(&self, eye: &Eye, frame: Frame) -> Option<(vk::Rect2D, u32, u32)> {
+        const LEVEL: usize = CELLS.ilog2() as usize;
+        const SIDE: usize = CELLS;
+        let bounds = projected(eye, frame).uv;
+        let mut lo = [SIDE; 2];
+        let mut hi = [0; 2];
+        let mut span = (u32::MAX, 0);
+        // DFS needs at most three pending siblings per quadtree level.
+        let mut nodes = [(0usize, 0usize, 0usize); 1 + 3 * LEVEL];
+        let mut used = 1;
+        while used > 0 {
+            used -= 1;
+            let (level, x, y) = nodes[used];
+            let i = (y << level) + x;
+            let tile = self.levels[level][i];
+            if tile.end == 0 || !tile.uv.includes(&bounds) {
+                continue;
+            }
+            if level != LEVEL
+                && !(0..2).all(|j| bounds.lo[j] <= tile.uv.lo[j] && tile.uv.hi[j] <= bounds.hi[j])
+            {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        nodes[used] = (level + 1, 2 * x + dx, 2 * y + dy);
+                        used += 1;
+                    }
+                }
+                continue;
+            }
+            let native = self.strip_spans[level][i];
+            span.0 = span.0.min(native.0);
+            span.1 = span.1.max(native.1);
+            let shift = LEVEL - level;
+            lo = [lo[0].min(x << shift), lo[1].min(y << shift)];
+            hi = [hi[0].max((x + 1) << shift), hi[1].max((y + 1) << shift)];
+        }
+        if hi[0] == 0 {
+            return None;
+        }
+        let v = eye.viewport;
+        let start = [
+            lo[0] as u32 * v.extent.width / SIDE as u32,
+            lo[1] as u32 * v.extent.height / SIDE as u32,
+        ];
+        let end = [
+            (hi[0] as u32 * v.extent.width).div_ceil(SIDE as u32),
+            (hi[1] as u32 * v.extent.height).div_ceil(SIDE as u32),
+        ];
+        let differing = (lo[0] ^ (hi[0] - 1)) | (lo[1] ^ (hi[1] - 1));
+        let shift = differing.checked_ilog2().map_or(0, |bit| bit as usize + 1);
+        let level = LEVEL - shift;
+        let tile = self.levels[level][(lo[1] >> shift) * (1 << level) + (lo[0] >> shift)];
+        let native = (self.levels[0][0].start + span.0, span.1 - span.0);
+        let (first, count) = if native.1 < tile.end - tile.start {
+            native
+        } else {
+            (tile.start, tile.end - tile.start)
+        };
+        Some((
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: v.offset.x + start[0] as i32,
+                    y: v.offset.y + start[1] as i32,
+                },
+                extent: vk::Extent2D {
+                    width: end[0] - start[0],
+                    height: end[1] - start[1],
+                },
+            },
+            first,
+            count,
+        ))
+    }
+
+    pub fn full_range(&self) -> (u32, u32) {
+        let root = self.levels[0][0];
+        (root.start, root.end - root.start)
+    }
+
+    /// The projective image of a ray rectangle on a front-facing plane is
+    /// bounded by its four corners. Include all three calibrated rays and an
+    /// entire tile's source footprint as a guard for the SDF derivative.
+    pub(crate) fn opaque_core(
+        &self,
+        eye: &Eye,
+        surface: &Surface,
+    ) -> Option<(vk::Rect2D, u32, u32)> {
+        let f = surface.frame;
+        let q = [eye.rotation[0], eye.rotation[1], eye.rotation[2]];
+        let [left, right, up, down] = eye.fov;
+        for (level, tiles) in self.levels[..=FOOTPRINT_LEVEL].iter().enumerate() {
+            let side = 1u32 << level;
+            for (i, tile) in tiles.iter().enumerate() {
+                let [u0, v0, u1, v1] = tile.uv.shader_bounds();
+                if tile.end == 0 || u0 < 0. || v0 < 0. || u1 > 1. || v1 > 1. {
+                    continue;
+                }
+                let mut extent = Bounds::empty();
+                let mut corners = 0;
+                for u in [u0, u1] {
+                    for v in [v0, v1] {
+                        let dir = [left + (right - left) * u, up + (down - up) * v, -1.];
+                        let ray = add(
+                            dir,
+                            scale(
+                                cross(q, add(cross(q, dir), scale(dir, eye.rotation[3]))),
+                                2.,
+                            ),
+                        );
+                        if let Some((xy, _)) = f.project(eye.origin, ray) {
+                            extent.point(xy);
+                            corners += 1;
+                        }
+                    }
+                }
+                let margin = surface.corner_radius_px.max(0.)
+                    + 1.
+                    + (extent.hi[0] - extent.lo[0]).hypot(extent.hi[1] - extent.lo[1]);
+                if corners != 4
+                    || !(0..2)
+                        .all(|j| extent.lo[j] > margin && extent.hi[j] < f.logical[j] - margin)
+                {
+                    continue;
+                }
+                // Keep derivative helper lanes inside the proven optical cell.
+                let rect = eye.viewport;
+                let edges = |size: u32, n: u32| {
+                    (
+                        (size * n).div_ceil(side) + 2,
+                        (size * (n + 1) / side).saturating_sub(2),
+                    )
+                };
+                let (x, r) = edges(rect.extent.width, i as u32 % side);
+                let (y, b) = edges(rect.extent.height, i as u32 / side);
+                if r > x && b > y {
+                    return Some((
+                        vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: rect.offset.x + x as i32,
+                                y: rect.offset.y + y as i32,
+                            },
+                            extent: vk::Extent2D {
+                                width: r - x,
+                                height: b - y,
+                            },
+                        },
+                        tile.start,
+                        tile.end - tile.start,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn regions(
+        &self,
+        eye: &Eye,
+        surfaces: &[Surface],
+        projections: bool,
+    ) -> Result<Vec<OpticalRegion>> {
+        let candidates: Vec<_> = surfaces
+            .iter()
+            .map(|s| (projected(eye, s.bounds_frame()), *s))
+            .collect();
+        let root = self.levels[0][0];
+        let visible: Vec<_> = candidates
+            .iter()
+            .filter(|(p, _)| root.uv.includes(&p.uv))
+            .collect();
+        if !projections {
+            let groups = depth_groups(eye, root.uv, &visible);
+            let mut regions = Vec::new();
+            let mut ordered = Vec::with_capacity(MAX_SURFACES);
+            for group in groups.iter().rev() {
+                if let [i] = group.as_slice() {
+                    ordered.push(*i);
+                    if ordered.len() < MAX_SURFACES {
+                        continue;
+                    }
+                }
+                if !ordered.is_empty() {
+                    ordered.reverse();
+                    regions.push(region(root, eye.viewport, &visible, Some(&ordered)));
+                    ordered.clear();
+                }
+                if group.len() > 1 {
+                    let members: Vec<_> = group.iter().map(|&i| visible[i]).collect();
+                    if group.len() == 2 {
+                        regions.push(region(root, eye.viewport, &members, None));
+                    } else {
+                        regions.extend(self.partition(eye, &members, false)?);
+                    }
+                }
+            }
+            if !ordered.is_empty() {
+                ordered.reverse();
+                regions.push(region(root, eye.viewport, &visible, Some(&ordered)));
+            }
+            return Ok(regions);
+        }
+        if visible.len() <= MAX_SURFACES
+            && let Some(order) = depth_order(eye, root.uv, &visible)
+        {
+            return Ok(vec![region(root, eye.viewport, &visible, Some(&order))]);
+        }
+        self.partition(eye, &visible, true)
+    }
+
+    fn partition(
+        &self,
+        eye: &Eye,
+        candidates: &[&(Projection, Surface)],
+        projections: bool,
+    ) -> Result<Vec<OpticalRegion>> {
+        let mut regions = Vec::new();
+        let mut queue = vec![(0usize, 0usize, 0usize)];
+        while let Some((level, x, y)) = queue.pop() {
+            let side = 1 << level;
+            let t = self.levels[level][y * side + x];
+            if t.end == 0 {
+                continue;
+            }
+            let visible: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|(p, _)| t.uv.includes(&p.uv))
+                .collect();
+            if visible.is_empty() && !projections {
+                continue;
+            }
+            let certified = (visible.len() <= MAX_SURFACES)
+                .then(|| depth_order(eye, t.uv, &visible))
+                .flatten();
+            if visible.len() > MAX_SURFACES || (certified.is_none() && level < 3) {
+                ensure!(
+                    level + 1 < self.levels.len(),
+                    "direct optical tile ({x},{y}) covers {} surfaces; local limit {MAX_SURFACES}",
+                    visible.len()
+                );
+                for j in 0..2 {
+                    for i in 0..2 {
+                        queue.push((level + 1, x * 2 + i, y * 2 + j));
+                    }
+                }
+                continue;
+            }
+            // Half-open integer pixel ownership, split exactly at pixel centres.
+            let edge = |width: u32, n: usize| {
+                ((2 * u64::from(width) * n as u64 + side as u64 - 1) / (2 * side as u64)) as u32
+            };
+            let v = eye.viewport;
+            let (x0, y0) = (edge(v.extent.width, x), edge(v.extent.height, y));
+            let (w, h) = (
+                edge(v.extent.width, x + 1) - x0,
+                edge(v.extent.height, y + 1) - y0,
+            );
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: v.offset.x + x0 as i32,
+                    y: v.offset.y + y0 as i32,
+                },
+                extent: vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+            };
+            regions.push(region(t, scissor, &visible, certified.as_deref()));
+        }
+        Ok(regions)
+    }
+}
+
+fn region(
+    t: Tile,
+    scissor: vk::Rect2D,
+    visible: &[&(Projection, Surface)],
+    order: Option<&[usize]>,
+) -> OpticalRegion {
+    let mut bounds = [[0.; 4]; MAX_SURFACES];
+    let n = order.map_or(visible.len(), <[usize]>::len);
+    let surfaces = (0..n)
+        .map(|i| {
+            let (projection, surface) = visible[order.map_or(i, |indices| indices[i])];
+            bounds[i] = projection.uv.shader_bounds();
+            *surface
+        })
+        .collect();
+    OpticalRegion {
+        ordered: order.is_some(),
+        first: t.start,
+        count: t.end - t.start,
+        scissor,
+        surfaces,
+        bounds,
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use hyperspace_scene::coverage::AlphaCoverage;
+
+    fn surface(center: [f32; 3], yaw: f32, curve: f32) -> Surface {
+        let mut frame = Frame::new(center, [1.2, 1.0], [1600., 900.], [0., yaw, 0.]);
+        frame.curve = curve;
+        Surface {
+            frame,
+            texture: None,
+            coverage: AlphaCoverage::default(),
+            island: None,
+            corner_radius_px: 0.,
+            glass_edge: true,
+            tint: [1.; 4],
+        }
+    }
+
+    #[test]
+    fn opaque_core_contains_only_rounded_interior_for_all_calibrated_rays() {
+        let mut levels: Vec<_> = (0..=FOOTPRINT_LEVEL)
+            .map(|level| vec![Tile::empty(); 1 << (2 * level)])
+            .collect();
+        let i = 5;
+        levels[2][i] = Tile {
+            uv: Bounds {
+                lo: [0.49, 0.49],
+                hi: [0.51, 0.51],
+            },
+            start: 17,
+            end: 35,
+        };
+        let mut grid = OpticalGrid {
+            levels,
+            strip_spans: vec![],
+        };
+        let eye = Eye {
+            rotation: [0., 0., 0., 1.],
+            origin: [0.; 3],
+            fov: [-1., 1., 1., -1.],
+            panel_rotation: [1., 0., 0., 1.],
+            viewport: vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 100 },
+                extent: vk::Extent2D {
+                    width: 100,
+                    height: 100,
+                },
+            },
+            first_index: 0,
+            index_count: 0,
+        };
+        let mut window = surface([0., 0., -1.], 0., 0.);
+        window.corner_radius_px = 20.;
+        let (rect, first, count) = grid.opaque_core(&eye, &window).unwrap();
+        assert_eq!((first, count), (17, 18));
+        assert_eq!(
+            (
+                rect.offset.x,
+                rect.offset.y,
+                rect.extent.width,
+                rect.extent.height
+            ),
+            (27, 127, 21, 21)
+        );
+        for x in [0.49, 0.50, 0.51] {
+            for y in [0.49, 0.50, 0.51] {
+                let (xy, _) = window
+                    .frame
+                    .project(eye.origin, [2. * x - 1., 1. - 2. * y, -1.])
+                    .unwrap();
+                assert!(window.frame.inside_rounded(xy, window.corner_radius_px));
+            }
+        }
+        grid.levels[2][i].uv.hi[0] = 1.01;
+        assert!(grid.opaque_core(&eye, &window).is_none());
+        grid.levels[2][i].uv.hi = [0.51, 0.51];
+        window.frame.position[0] = 0.99 * window.frame.size[0] / 2.;
+        assert!(grid.opaque_core(&eye, &window).is_none());
+    }
+
+    #[test]
+    fn ordered_regions_preserve_depth_and_reject_crossing_surfaces() {
+        let eye = Eye {
+            rotation: [0., 0., 0., 1.],
+            origin: [0.032, 0., 0.],
+            fov: [-1., 1., 1., -1.],
+            panel_rotation: [1., 0., 0., 1.],
+            viewport: vk::Rect2D::default(),
+            first_index: 0,
+            index_count: 0,
+        };
+        let full = Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        };
+        let cone = Bounds {
+            lo: [0.55, 0.46],
+            hi: [0.58, 0.54],
+        };
+        let ordered = |s: &[Surface], uv| {
+            let items: Vec<_> = s.iter().map(|s| (projected(&eye, s.frame), *s)).collect();
+            depth_order(&eye, uv, &items.iter().collect::<Vec<_>>())
+                .map(|indices| indices[..s.len()].iter().map(|&i| s[i]).collect::<Vec<_>>())
+        };
+        let crossing = [
+            surface([0., 0., -1.], -25., 0.),
+            surface([0., 0., -1.], 25., 0.),
+        ];
+        assert!(ordered(&crossing, full).is_none());
+        let surround = [
+            surface([0., 0., -0.5], 0., 0.),
+            crossing[0],
+            crossing[1],
+            surface([0., 0., -2.0], 0., 0.),
+        ];
+        let pairs: Vec<_> = surround
+            .iter()
+            .map(|s| (projected(&eye, s.frame), *s))
+            .collect();
+        let groups = depth_groups(&eye, full, &pairs.iter().collect::<Vec<_>>());
+        assert_eq!(groups, [vec![0], vec![1, 2], vec![3]]);
+
+        let mut cropped = crossing;
+        for s in &mut cropped {
+            s.frame = s.frame.rect([1024., 0., 576., 900.], 0.);
+        }
+        let order = ordered(&cropped, full).expect("crossing lies outside the cropped overlap");
+        let ray = [0.4, 0., -1.];
+        let hits: Vec<_> = order
+            .iter()
+            .map(|shape| shape.frame.project(eye.origin, ray).unwrap().1)
+            .collect();
+        assert!(hits[0] < hits[1]);
+        let mixed = [
+            surface([0., 0., -1.5], 8., 1.8),
+            crossing[0],
+            crossing[1],
+            surface([0., 0., -2.], -10., 0.),
+        ];
+        let ordered = ordered(&mixed, cone).unwrap();
+        for row in 0..45 {
+            for col in 0..63 {
+                let u = cone.lo[0] + (cone.hi[0] - cone.lo[0]) * (col as f32 + 0.5) / 63.;
+                let v = cone.lo[1] + (cone.hi[1] - cone.lo[1]) * (row as f32 + 0.5) / 45.;
+                let dir = [2. * u - 1., 1. - 2. * v, -1.];
+                let distances: Vec<_> = ordered
+                    .iter()
+                    .filter_map(|s| {
+                        s.frame
+                            .project(eye.origin, dir)
+                            .and_then(|(xy, t)| s.frame.inside(xy).then_some(t))
+                    })
+                    .collect();
+                assert!(distances.len() >= 3);
+                assert!(distances.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+        let outer = surface([0., 0., -1.05], 0., 1.05);
+        let inner = surface([0., 0., -1.], 0., 1.);
+        let patch = surface([0., 0., -0.985], 0., 0.);
+        let mut small = patch;
+        small.frame.size = [0.12, 0.14];
+        for (a, b) in [(inner, outer), (small, inner)] {
+            let items = [(projected(&eye, b.frame), b), (projected(&eye, a.frame), a)];
+            assert!(matches!(
+                overlap(&eye, full, &items[0], &items[1]),
+                Overlap::Ordered { a_nearer: false }
+            ));
+            for x in [-0.04, 0., 0.04] {
+                let ray = [x, 0., -1.];
+                assert!(
+                    a.frame.project(eye.origin, ray).unwrap().1
+                        < b.frame.project(eye.origin, ray).unwrap().1
+                );
+            }
+        }
+        let ambiguous_cylinder = [crossing[0], surface([0., 0., -1.], 0., 1.5)];
+        let pairs: Vec<_> = ambiguous_cylinder
+            .iter()
+            .map(|s| (projected(&eye, s.frame), *s))
+            .collect();
+        assert!(depth_order(&eye, full, &pairs.iter().collect::<Vec<_>>()).is_none());
+    }
+}

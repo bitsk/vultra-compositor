@@ -1,0 +1,39 @@
+Source: xr-shell
+Section: x11
+Priority: optional
+Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
+Build-Depends: debhelper-compat (= 13), cargo (>= 1.89), rustc (>= 1.89), glslang-tools, librust-xr-spatial-kit-dev (>= 0.2.6)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: xr-shell
+Provides: xr-desktop-protocol-2
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, libvulkan1, libopenxr-loader1
+Recommends: xr-environment-qingkong, xr-spatial-style-ukui (>= 0.2.4)
+Description: Vultra spatial compositor for the HyperSpace XR desktop
+ Renders a versioned panoramic environment through an OpenXR Vulkan stereo
+ session. A separately configured OpenXR loader and runtime are required;
+ development profiles may provide an isolated loader. Installation does not
+ launch XR or change the selected runtime.
+
+Package: xr-shell-direct
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, xr-monado-direct, libvulkan1
+Recommends: xr-environment-qingkong
+Description: single-pass direct-display HyperSpace desktop
+ Projects spatial windows directly into the display's calibrated optical mesh.
+ The session manager selects the desktop and owns its presentation lifetime.
+
+Package: librust-xr-protocols-dev
+Architecture: all
+Depends: ${misc:Depends}
+Description: dependency-free Lumen component protocol definitions
+ Role types, wire capabilities and message contracts for XR components.
+
+Package: librust-xr-component-ipc-dev
+Architecture: all
+Depends: ${misc:Depends}, librust-xr-protocols-dev (= ${binary:Version})
+Description: source SDK for local HyperSpace component IPC
+ Versioned Rust client, bounded seqpacket metadata, immutable snapshot FD
+ helpers and normative primitive types. The Shell owns this interface.

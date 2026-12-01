@@ -1,0 +1,331 @@
+use crate::projection::{NativeProjection, ProjectionFrame};
+use anyhow::{Context, Result, ensure};
+use ash::vk;
+use libloading::Library;
+use std::{ffi::c_void, mem::MaybeUninit, ptr, rc::Rc, sync::Arc};
+use vultra_gpu::{Gpu, ValidationStats};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Optics {
+    pub viewport: [u32; 4],
+    pub rotation: [f32; 4],
+    pub tan_fov: [f32; 4],
+    pub first_index: u32,
+    pub index_count: u32,
+}
+#[repr(C)]
+pub struct DisplayGpu {
+    instance: vk::Instance,
+    physical: vk::PhysicalDevice,
+    device: vk::Device,
+    queue: vk::Queue,
+    family: u32,
+    image_count: u32,
+    slot_count: u32,
+    format: vk::Format,
+    pub extent: vk::Extent2D,
+    pub render_pass: vk::RenderPass,
+    vertices: *const [f32; 8],
+    indices: *const u32,
+    vertex_count: u32,
+    index_count: u32,
+    pub eyes: [Optics; 2],
+    anisotropy: f32,
+    external_images: u32,
+    pub position_tracking_supported: u32,
+}
+#[repr(C)]
+pub struct Frame {
+    pub cmd: vk::CommandBuffer,
+    pub framebuffer: vk::Framebuffer,
+    pub slot: u32,
+    pub image_index: u32,
+    pub id: i64,
+    pub predicted_ns: i64,
+    pub period_ns: i64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub rotation: [f32; 4],
+    pub position: [f32; 3],
+}
+
+type Handle = *mut c_void;
+type Open = unsafe extern "C" fn(
+    u32,
+    *const vk::DebugUtilsMessengerCreateInfoEXT<'static>,
+    *mut Handle,
+    *mut DisplayGpu,
+) -> i32;
+type Begin = unsafe extern "C" fn(Handle, *mut Frame) -> i32;
+type Latch = unsafe extern "C" fn(Handle, *mut Pose, *mut u32) -> i32;
+type ViewsAt = unsafe extern "C" fn(Handle, i64, *mut Pose, *mut u32) -> i32;
+pub(crate) struct History {
+    display: Rc<Display>,
+    views_at: ViewsAt,
+}
+impl History {
+    pub(crate) fn at(&self, time: i64) -> Result<Option<[Pose; 2]>> {
+        let mut eyes = MaybeUninit::<[Pose; 2]>::uninit();
+        let mut flags = 0;
+        unsafe {
+            check(
+                (self.views_at)(
+                    self.display.handle,
+                    time,
+                    eyes.as_mut_ptr().cast(),
+                    &mut flags,
+                ),
+                "recorded stereo views",
+            )?;
+            Ok((flags & 17 == 17).then(|| eyes.assume_init()))
+        }
+    }
+}
+type Present =
+    unsafe extern "C" fn(Handle, u32, *const vk::Semaphore, u32, *const vk::Semaphore) -> i32;
+type Drain = unsafe extern "C" fn(Handle) -> i32;
+type StartClients = unsafe extern "C" fn(Handle) -> i32;
+type GetProjections = unsafe extern "C" fn(Handle, *mut *const NativeProjection, *mut u32) -> i32;
+type Close = unsafe extern "C" fn(Handle);
+
+pub struct Display {
+    handle: Handle,
+    pub info: DisplayGpu,
+    overwrite: unsafe extern "C" fn(Handle, u32, *mut vk::RenderPass, *mut vk::Framebuffer) -> i32,
+    begin: Begin,
+    latch: Latch,
+    present: Present,
+    drain: Drain,
+    close: Close,
+    projections: std::cell::OnceCell<GetProjections>,
+    _stats: Arc<ValidationStats>,
+    _lib: Library,
+}
+
+fn check(code: i32, operation: &str) -> Result<()> {
+    ensure!(code == 0, "direct display {operation} failed ({code})");
+    Ok(())
+}
+
+impl Display {
+    pub fn open(xcb: bool, validate: bool, stats: Arc<ValidationStats>) -> Result<Rc<Self>> {
+        unsafe {
+            let lib = Library::new("libvultra-direct.so")
+                .context("load in-process direct display provider")?;
+            let open: Open = *lib.get(b"vultra_direct_open\0")?;
+            let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
+            let begin = *lib.get(b"vultra_direct_begin\0")?;
+            let latch = *lib.get(b"vultra_direct_latch\0")?;
+            let present = *lib.get(b"vultra_direct_present\0")?;
+            let drain = *lib.get(b"vultra_direct_drain\0")?;
+            let close = *lib.get(b"vultra_direct_close\0")?;
+            let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(vultra_gpu::validation_message))
+                .user_data(Arc::as_ptr(&stats) as *mut c_void);
+            let mut handle = ptr::null_mut();
+            let mut info = MaybeUninit::uninit();
+            check(
+                open(
+                    u32::from(xcb),
+                    if validate { &debug } else { ptr::null() },
+                    &mut handle,
+                    info.as_mut_ptr(),
+                ),
+                "open",
+            )?;
+            let this = Rc::new(Self {
+                handle,
+                info: info.assume_init(),
+                overwrite,
+                begin,
+                latch,
+                present,
+                drain,
+                close,
+                projections: std::cell::OnceCell::new(),
+                _stats: stats,
+                _lib: lib,
+            });
+            let i = &this.info;
+            ensure!(
+                i.slot_count == 2
+                    && i.image_count >= i.slot_count
+                    && i.vertex_count > 0
+                    && i.index_count > 0
+                    && !i.vertices.is_null()
+                    && !i.indices.is_null(),
+                "direct display returned invalid frame slots or distortion mesh"
+            );
+            ensure!(
+                matches!(
+                    i.format,
+                    vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+                ),
+                "direct display requires an sRGB target, received {:?}",
+                i.format
+            );
+            eprintln!(
+                "DIRECT_TARGET extent={}x{} slots={} images={} format={:?} anisotropy={} external_images={}",
+                i.extent.width,
+                i.extent.height,
+                i.slot_count,
+                i.image_count,
+                i.format,
+                i.anisotropy,
+                i.external_images
+            );
+            Ok(this)
+        }
+    }
+    pub fn xcb_window(&self) -> Result<u32> {
+        type Window = unsafe extern "C" fn(Handle, *mut u32) -> i32;
+        unsafe {
+            let window: Window = *self._lib.get(b"vultra_direct_xcb_window\0")
+                .context("load host window interface")?;
+            let mut id = 0;
+            check(window(self.handle, &mut id), "query XCB window")?;
+            ensure!(id != 0, "direct display returned no XCB window");
+            Ok(id)
+        }
+    }
+
+    pub fn gpu(self: &Rc<Self>) -> Result<Rc<Gpu>> {
+        let i = &self.info;
+        unsafe {
+            Gpu::from_display(
+                Rc::clone(self) as Rc<dyn std::any::Any>,
+                i.instance,
+                i.physical,
+                i.device,
+                i.family,
+                i.queue,
+                i.anisotropy,
+                i.external_images != 0,
+            )
+        }
+    }
+    pub fn start_openxr_clients(&self) -> Result<()> {
+        ensure!(
+            self.projections.get().is_none(),
+            "OpenXR IPC already started"
+        );
+        unsafe {
+            let start: StartClients = *self
+                ._lib
+                .get(b"vultra_direct_start_clients\0")
+                .context("load direct OpenXR IPC service")?;
+            let projections = *self
+                ._lib
+                .get(b"vultra_direct_projections\0")
+                .context("load direct OpenXR projection source")?;
+            check(start(self.handle), "start OpenXR IPC")?;
+            self.projections
+                .set(projections)
+                .expect("start OpenXR IPC once");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn projections(&self) -> Result<Option<ProjectionFrame>> {
+        let Some(&provide) = self.projections.get() else {
+            return Ok(None);
+        };
+        let mut ptr = ptr::null();
+        let mut count = 0;
+        unsafe {
+            check(
+                provide(self.handle, &mut ptr, &mut count),
+                "collect OpenXR projection layers",
+            )?;
+            if count == 0 {
+                return Ok(None);
+            }
+            ensure!(
+                !ptr.is_null() && count as usize <= crate::projection::MAX_PROJECTIONS,
+                "OpenXR projection array exceeds the configured capacity"
+            );
+            ProjectionFrame::from_native(std::slice::from_raw_parts(ptr, count as usize)).map(Some)
+        }
+    }
+
+    pub(crate) fn history(self: &Rc<Self>) -> Result<History> {
+        let views_at = unsafe {
+            *self
+                ._lib
+                .get(b"vultra_direct_views_at\0")
+                .context("load recorded QSP1 view poses")?
+        };
+        Ok(History {
+            display: Rc::clone(self),
+            views_at,
+        })
+    }
+    pub fn openxr_enabled(&self) -> bool {
+        self.projections.get().is_some()
+    }
+
+    pub fn mesh(&self) -> (&[[f32; 8]], &[u32]) {
+        unsafe {
+            (
+                std::slice::from_raw_parts(self.info.vertices, self.info.vertex_count as usize),
+                std::slice::from_raw_parts(self.info.indices, self.info.index_count as usize),
+            )
+        }
+    }
+    pub fn overwrite_target(&self, image: u32) -> Result<(vk::RenderPass, vk::Framebuffer)> {
+        let mut pass = vk::RenderPass::null();
+        let mut fb = vk::Framebuffer::null();
+        check(
+            unsafe { (self.overwrite)(self.handle, image, &mut pass, &mut fb) },
+            "overwrite target",
+        )?;
+        Ok((pass, fb))
+    }
+
+    pub fn begin(&self) -> Result<Frame> {
+        let mut frame = MaybeUninit::uninit();
+        unsafe {
+            check((self.begin)(self.handle, frame.as_mut_ptr()), "acquire")?;
+            Ok(frame.assume_init())
+        }
+    }
+    pub fn latch(&self) -> Result<(u32, Option<[Pose; 2]>)> {
+        let mut eyes = MaybeUninit::<[Pose; 2]>::uninit();
+        let mut flags = 0;
+        unsafe {
+            check(
+                (self.latch)(self.handle, eyes.as_mut_ptr().cast(), &mut flags),
+                "late pose",
+            )?;
+            Ok((flags, (flags & 17 == 17).then(|| eyes.assume_init())))
+        }
+    }
+    pub fn present(&self) -> Result<()> {
+        unsafe {
+            check(
+                (self.present)(self.handle, 0, ptr::null(), 0, ptr::null()),
+                "present",
+            )
+        }
+    }
+    pub fn drain(&self) -> Result<()> {
+        unsafe { check((self.drain)(self.handle), "drain") }
+    }
+}
+impl Drop for Display {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
+    }
+}

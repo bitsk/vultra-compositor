@@ -1,0 +1,10 @@
+[package]
+name = "vultra-gpu"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+openxr = "=0.22.0"

@@ -1,0 +1,12 @@
+[package]
+name = "vultra-backend-ar-dp"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+hyperspace-scene = { path = "../../hyperspace-wm/hyperspace-scene" }
+hyperspace-wm = { path = "../../hyperspace-wm/hyperspace-wm" }
+libc = "0.2"
+vultra-backend-direct = { path = "../vultra-backend-direct" }

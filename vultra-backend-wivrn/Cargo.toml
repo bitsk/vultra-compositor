@@ -1,0 +1,17 @@
+[package]
+name = "vultra-backend-wivrn"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+hyperspace-scene = { path = "../../hyperspace-wm/hyperspace-scene" }
+vultra-backend-direct = { path = "../vultra-backend-direct" }
+vultra-compositor = { path = "../vultra-compositor" }
+vultra-gpu = { path = "../vultra-gpu" }
+xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
+
+[dev-dependencies]
+libc = "0.2"

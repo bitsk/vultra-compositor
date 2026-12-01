@@ -1,0 +1,432 @@
+xr-shell (0.3.28) unstable; urgency=medium
+
+  * Reuse parsed controller vertices across XR session handoffs.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 13:33:03 +0800
+
+xr-shell (0.3.27) unstable; urgency=medium
+
+  * Retain atlas coordinates and bindings for pixel-only window updates.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 12:32:08 +0800
+
+xr-shell (0.3.26) unstable; urgency=medium
+
+  * Build window atlas mipmaps only through the sampler maximum LOD.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 12:26:02 +0800
+
+xr-shell (0.3.25) unstable; urgency=medium
+
+  * Reuse prepared panel layout across serial-only state and native pixel updates.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 09:04:13 +0800
+
+xr-shell (0.3.23) unstable; urgency=medium
+
+  * Track used frame snapshot identifiers in compact numeric ranges.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 05:34:37 +0800
+
+xr-shell (0.3.22) unstable; urgency=medium
+
+  * Expose the component socket for event-driven transport.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 05:22:12 +0800
+
+xr-shell (0.3.21) unstable; urgency=medium
+
+  * Write immutable pixel snapshots directly from shared rows.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 05:16:10 +0800
+
+xr-shell (0.3.20) unstable; urgency=medium
+
+  * Regenerate atlas mipmaps only where window and gutter pixels changed.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 04:16:05 +0800
+
+xr-shell (0.3.19) unstable; urgency=medium
+
+  * Map validated immutable packed window snapshots for atlas uploads.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 04:10:08 +0800
+
+xr-shell (0.3.18) unstable; urgency=medium
+
+  * Sample native premultiplied window pixels directly in the spatial atlas.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 04:04:48 +0800
+
+xr-shell (0.3.17) unstable; urgency=medium
+
+  * Skip redundant window pixel conversions and reuse completed atlas uploads.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 03:49:18 +0800
+
+xr-shell (0.3.16) unstable; urgency=medium
+
+  * Read tightly packed Wayland window snapshots in one transfer.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 03:40:56 +0800
+
+xr-shell (0.3.15) unstable; urgency=medium
+
+  * Route focused application feedback to its active controller source.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 03:12:58 +0800
+
+xr-shell (0.3.14) unstable; urgency=medium
+
+  * Preserve transparent spatial file ornaments and shared window controls.
+  * Keep the initial client canvas and angular text metrics at desktop spawn.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 02:53:34 +0800
+
+xr-shell (0.3.13) unstable; urgency=medium
+
+  * Reuse stationary panel geometry and shared mesh vertices in stereo draws.
+  * Honor the session hand tracking preference when locating joints.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 02:11:57 +0800
+
+xr-shell (0.3.12) unstable; urgency=medium
+
+  * Interpolate rotated panorama rays across the background triangle.
+  * Reuse static panel uniforms and separate frame wait timings.
+
+ -- bits <bigbits@hackx.cc>  Sat, 28 Nov 2026 20:57:51 +0800
+
+xr-shell (0.3.11) unstable; urgency=medium
+
+  * Share window controls and curved geometry with opted-in spatial panels.
+
+ -- bits <bigbits@hackx.cc>  Mon, 23 Nov 2026 19:20:19 +0800
+
+xr-shell (0.3.10) unstable; urgency=medium
+
+  * Deliver Home long-press recenter to the foreground XR application.
+
+ -- bits <bigbits@hackx.cc>  Mon, 23 Nov 2026 01:00:44 +0800
+
+xr-shell (0.3.9) unstable; urgency=medium
+
+  * Retain desktop state while yielding the OpenXR session to an immersive app.
+
+ -- bits <bigbits@hackx.cc>  Sun, 22 Nov 2026 23:36:48 +0800
+
+xr-shell (0.3.8) unstable; urgency=medium
+
+  * Use one plug symbol for external power without charging.
+
+ -- bits <bigbits@hackx.cc>  Sun, 22 Nov 2026 15:16:24 +0800
+
+xr-shell (0.3.7) unstable; urgency=medium
+
+  * Draw separate single-bolt, double-bolt and plug battery symbols.
+
+ -- bits <bigbits@hackx.cc>  Sun, 22 Nov 2026 15:12:38 +0800
+
+xr-shell (0.3.6) unstable; urgency=medium
+
+  * Draw charging, fast charging and external power battery symbols.
+
+ -- bits <bigbits@hackx.cc>  Thu, 19 Nov 2026 01:15:48 +0800
+
+xr-shell (0.3.5) unstable; urgency=medium
+
+  * Handle spatial panel move and uniform scale gestures without client input.
+
+ -- bits <bigbits@hackx.cc>  Thu, 19 Nov 2026 01:06:38 +0800
+
+xr-shell (0.3.4+xr1) unstable; urgency=medium
+
+  * Add separate opaque/translucent GPU diagnostic draw selection and align Kit dependencies.
+
+ -- bits <bigbits@hackx.cc>  Tue, 17 Nov 2026 10:06:05 +0800
+
+xr-shell (0.3.4) unstable; urgency=medium
+
+  * Restore one-shot Home long-press recenter through fresh runtime controls.
+  * Keep recenter local to Shell X/Z/yaw while preserving the floor.
+
+ -- bits <bigbits@hackx.cc>  Tue, 17 Nov 2026 09:55:33 +0800
+
+xr-shell (0.3.3) unstable; urgency=medium
+
+  * Submit XR layers before the single stereo batch CPU completion wait.
+  * Retain pending resources through XR submission and error cleanup.
+  * Separate queue submission and post-end-frame retirement telemetry.
+
+ -- bits <bigbits@hackx.cc>  Tue, 17 Nov 2026 02:44:35 +0800
+
+xr-shell (0.3.2) unstable; urgency=medium
+
+  * Locate render views after scene preparation and swapchain waits.
+  * Keep projection metadata and focus crops aligned with the rendered views.
+  * Record separate input and render pose timing observations.
+
+ -- bits <bigbits@hackx.cc>  Tue, 17 Nov 2026 02:32:06 +0800
+
+xr-shell (0.3.1) unstable; urgency=medium
+
+  * Load installed themes without content digest gates or diagnostic hashes.
+
+ -- bits <bigbits@hackx.cc>  Mon, 16 Nov 2026 23:08:36 +0800
+
+xr-shell (0.3.0) unstable; urgency=medium
+
+  * Separate Vultra from device camera and controller taps; consume OpenXR hand and environment capabilities.
+
+ -- bits <bigbits@hackx.cc>  Mon, 16 Nov 2026 16:54:22 +0800
+
+xr-shell (0.2.35) unstable; urgency=medium
+
+  * Draw a built-in neutral controller and aim ray when device artwork is absent.
+
+ -- bits <bigbits@hackx.cc>  Mon, 16 Nov 2026 15:54:28 +0800
+
+xr-shell (0.2.34) unstable; urgency=medium
+
+  * Reject pixels belonging to the other depth pass before sRGB conversion.
+
+ -- bits <bigbits@hackx.cc>  Fri, 13 Nov 2026 17:09:14 +0800
+
+xr-shell (0.2.33) unstable; urgency=medium
+
+  * Keep stage statistics, not every retained frame, in the exit summary.
+
+ -- bits <bigbits@hackx.cc>  Fri, 13 Nov 2026 15:53:48 +0800
+
+xr-shell (0.2.32) unstable; urgency=medium
+
+  * Parse the built-in style tokens once instead of for every draw of every frame.
+  * Add a diagnostic XR_SHELL_DRAW_SKIP launch switch for GPU cost attribution.
+
+ -- bits <bigbits@hackx.cc>  Fri, 13 Nov 2026 15:41:41 +0800
+
+xr-shell (0.2.31) unstable; urgency=medium
+
+  * Add bounded per-frame input, model, CPU and optional GPU timestamp observations.
+
+ -- bits <bigbits@hackx.cc>  Fri, 13 Nov 2026 10:28:40 +0800
+
+xr-shell (0.2.30) unstable; urgency=medium
+
+  * Reflect live input selection and toggle passthrough without competing capture.
+
+ -- bits <bigbits@hackx.cc>  Thu, 12 Nov 2026 16:42:54 +0800
+
+xr-shell (0.2.29) unstable; urgency=medium
+
+  * Consume OpenXR hand joints and render articulated hands for spatial input.
+
+ -- bits <bigbits@hackx.cc>  Thu, 12 Nov 2026 13:39:41 +0800
+
+xr-shell (0.2.28) unstable; urgency=medium
+
+  * Use gesture grip/aim actions without drawing a physical controller body.
+
+ -- bits <bigbits@hackx.cc>  Thu, 12 Nov 2026 10:43:15 +0800
+
+xr-shell (0.2.27) unstable; urgency=medium
+
+  * Remove interior/tray shadows and coloured haze; retain a single thin rim.
+  * Curve the shared taskbar ribbon and retain curved child hit geometry.
+  * Keep neutral exterior contact shadows and icon tray edges.
+
+ -- bits <bigbits@hackx.cc>  Wed, 11 Nov 2026 18:55:54 +0800
+
+xr-shell (0.2.26) unstable; urgency=medium
+
+  * Reconcile acknowledged keyboard focus when a focused ancestor loses a popup.
+
+ -- bits <bigbits@hackx.cc>  Sat, 07 Nov 2026 15:19:00 +0800
+
+xr-shell (0.2.25) unstable; urgency=medium
+
+  * Separate trigger, grip, secondary and thumbstick click with hysteresis.
+  * Preserve mouse button identity across focus acknowledgement and cancellation.
+  * Stabilize repeated spatial clicks and route curved stick scroll to the hover target.
+
+ -- bits <bigbits@hackx.cc>  Sat, 07 Nov 2026 14:58:03 +0800
+
+xr-shell (0.2.24) unstable; urgency=medium
+
+  * Coalesce UI atlas preparation after input into one batch per rendered frame.
+  * Avoid repeated full scene traversal for companion animation and node order.
+  * Retain developer A/B/A reference path and bounded atlas/pose timing evidence.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 16:39:27 +0800
+
+xr-shell (0.2.23) unstable; urgency=medium
+
+  * Add bounded controller pose/stage observations and developer-only draw isolation.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 16:15:16 +0800
+
+xr-shell (0.2.22) unstable; urgency=medium
+
+  * Crop foreground projection sub-images at native density for opt-in Quad.
+  * Clear transparent layer contents before reusing swapchain images.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 14:58:01 +0800
+
+xr-shell (0.2.21) unstable; urgency=medium
+
+  * Keep native Quad opt-in after measured compositor cost; retain frame audit.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 13:03:23 +0800
+
+xr-shell (0.2.20) unstable; urgency=medium
+
+  * Audit application frame timing and add guarded focused Quad composition.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 12:49:33 +0800
+
+xr-shell (0.2.19) unstable; urgency=medium
+
+  * Fix spatial hit arbitration, window resize/reflow and companion feedback.
+  * Stage raw UI pixels and GPU gutters in the stereo frame submission.
+
+ -- bits <bigbits@hackx.cc>  Fri, 06 Nov 2026 10:50:38 +0800
+
+xr-shell (0.2.18) unstable; urgency=medium
+
+  * Drain peer packets while clients receive the normal session ending event.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 21:17:15 +0800
+
+xr-shell (0.2.17) unstable; urgency=medium
+
+  * Use binocular horizon placement, independent pointer captures and spherical grabs.
+  * Render GPU SDF controls, per-eye optical highlights and normal-aligned ray feedback.
+  * Batch stereo recording and add opaque depth plus padded mipmapped UI sampling.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 20:01:31 +0800
+
+xr-shell (0.2.16) unstable; urgency=medium
+
+  * Add negotiated horizon-relative panel spawning with frozen user-facing frames.
+  * Use the same spawned frames for panel rendering and ray hit testing.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 03:11:13 +0800
+
+xr-shell (0.2.15) unstable; urgency=medium
+
+  * Render companion controls for classified Xwayland application windows.
+  * Focus newly mapped X11 application windows without decorating popups.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 02:59:23 +0800
+
+xr-shell (0.2.14) unstable; urgency=medium
+
+  * Recenter the desktop with a one-second hold of either A081 Home button.
+  * Keep floor height and taskbar mode, cancel captures and stale holds.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 01:25:10 +0800
+
+xr-shell (0.2.13) unstable; urgency=medium
+
+  * Draw controller rays to the same surface hit used for interaction.
+  * Show hit reticles and retain captured-plane feedback while dragging.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 00:51:22 +0800
+
+xr-shell (0.2.12) unstable; urgency=medium
+
+  * Cache independent control rasters and upload only changed atlas rectangles.
+  * Keep hover transitions off the full-scene raster and device-idle path.
+
+ -- bits <bigbits@hackx.cc>  Thu, 05 Nov 2026 00:40:42 +0800
+
+xr-shell (0.2.11) unstable; urgency=medium
+
+  * Bind real controller grip, trigger, back and thumbstick actions.
+  * Render separately installed stock controller meshes with depth and textures.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 23:46:52 +0800
+
+xr-shell (0.2.10) unstable; urgency=medium
+
+  * Default to a fixed taskbar with explicit smooth fixed/follow mode changes.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 22:15:50 +0800
+
+xr-shell (0.2.9) unstable; urgency=medium
+
+  * Share one lazy-follow anchor across taskbar roots and independent panels.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 21:51:05 +0800
+
+xr-shell (0.2.8) unstable; urgency=medium
+
+  * Match optical glass to the current control-library board reference.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 21:21:14 +0800
+
+xr-shell (0.2.7) unstable; urgency=medium
+
+  * Align the optical glass tint with measured Qingkong reference samples.
+  * Report the actual directional rim strengths in layout diagnostics.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 21:00:08 +0800
+
+xr-shell (0.2.6) unstable; urgency=medium
+
+  * Render typography with real Pango metrics, tabular digits and 2x vector sampling.
+  * Refine optical glass, monochrome status vectors and external window companions.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 20:35:37 +0800
+
+xr-shell (0.2.5) unstable; urgency=medium
+
+  * Add an opt-in UI origin frozen from actual valid stereo head positions.
+  * Translate UI rendering, sorting and ray hits together without changing XR poses.
+  * Record the original anchor sample and fixed offset in summary and captures.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 12:17:20 +0800
+
+xr-shell (0.2.4) unstable; urgency=medium
+
+  * Identify OpenXR reference-space and controller-action initialization steps.
+  * Record runtime view sample counts and each eye swapchain creation stage.
+  * Add failure context without changing bindings, geometry or rendering gates.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 11:26:57 +0800
+
+xr-shell (0.2.3) unstable; urgency=medium
+
+  * Capture raw OpenXR view-state flags and their validity/tracking meanings.
+  * Count located view validity and record first/last valid mean eye positions.
+  * Keep rendering, input gates and reference-space coordinates unchanged.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 10:41:28 +0800
+
+xr-shell (0.2.2) unstable; urgency=medium
+
+  * Render taskbar-sized application icons and independent information typography.
+  * Consume sliced art textures, preserve optical corners and render the light Qingkong theme.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 03:51:23 +0800
+
+xr-shell (0.2.1) unstable; urgency=medium
+
+  * Add optical glass lighting, extruded edges, soft shadows and client clipping.
+  * Add external corner resize controls and capsule-style system widgets.
+
+ -- bits <bigbits@hackx.cc>  Wed, 04 Nov 2026 03:12:31 +0800
+
+xr-shell (0.2.0) unstable; urgency=medium
+
+  * Add independent component scenes, immutable SHM windows and spatial input.
+  * Package the Shell-owned protocol SDK and local development control client.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 04 Nov 2026 00:28:51 +0800
+
+xr-shell (0.1.0) unstable; urgency=medium
+
+  * Package the Rust OpenXR panorama client with offline locked build inputs.
+  * Keep runtime selection and environment artwork in independent profiles.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Tue, 03 Nov 2026 22:36:48 +0800

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene_block.glsl"
+#include "atmosphere.glsl"
+#ifdef HAS_CAMERA
+#include "camera.glsl"
+#endif
+layout(location = 0) in vec4 position_red;
+layout(location = 1) in vec4 green_blue;
+layout(push_constant) uniform Eye { vec4 rotation, origin, fov, panel_rotation; ivec4 draw; } eye;
+#ifndef SKY_ONLY
+layout(location = 0) out vec3 red_ray;
+layout(location = 1) out vec3 green_ray;
+layout(location = 2) out vec3 blue_ray;
+#endif
+#ifndef OPAQUE_CORE
+layout(location = 3) out vec2 green_uv;
+#if (!defined(LAYER_DRAW) || defined(WINDOW_BACKDROP)) && !defined(HAS_CAMERA)
+layout(location = 4) out vec3 sky_radiance;
+#endif
+layout(location = 5) out vec4 red_blue_uv;
+#endif
+
+#if defined(WINDOW_BACKDROP) && (defined(HAS_CAMERA) || defined(HAS_PANORAMA))
+layout(location=6) out vec3 backdrop_r;
+layout(location=7) out vec3 backdrop_g;
+layout(location=8) out vec3 backdrop_b;
+#endif
+
+#ifdef HAS_PANORAMA
+layout(location=9) out vec4 angular_r;
+layout(location=10) out vec4 angular_g;
+layout(location=11) out vec4 angular_b;
+layout(location=12) out vec3 horizontal;
+// Interpolating angle times radius gives the angle of the interpolated
+// direction through second order. Two longitude charts put each cut behind
+// the other chart's selected hemisphere.
+vec4 angular(vec3 r,out float h) {
+    h=length(r.xz);
+    float len=length(r);
+    float lon=atan(r.x,-r.z)/6.28318530718;
+    // A vertex exactly on the equator must carry the one-sided residual
+    // too. At 1e-4 the cubic term of asin is below float precision.
+    float a=clamp(abs(r.y)/len,0.0001,1.);
+    float lat=acos(a)/3.14159265359;
+    // Some backends have a one-sided approximation error at the equator.
+    // Interpolate its magnitude, then restore the physical side per ray.
+    float latitude_residual=((lat-.5)+a/3.14159265359)*len;
+    return vec4(lon*h,(lon<0.?lon+1.:lon)*h,latitude_residual,len);
+}
+#endif
+#ifdef PROJECTION_DRAW
+layout(location=6) out vec3 red_projected;
+layout(location=7) out vec3 green_projected;
+layout(location=8) out vec3 blue_projected;
+vec3 project(vec4 q,vec3 r) { return r+2.*cross(q.xyz,cross(q.xyz,r)+q.w*r); }
+#endif
+
+#ifdef DEPTH_BAND
+layout(location=6) out vec4 red_depth_ray;
+layout(location=7) out vec4 green_depth_ray;
+layout(location=8) out vec4 blue_depth_ray;
+vec4 band_ray(Projection p, vec3 ray) {
+    vec3 q = p.rotation.xyz;
+    vec3 d = ray + 2.*cross(q, cross(q, ray) + p.rotation.w*ray);
+    return vec4(d, dot(p.camera_origin.xyz-eye.origin.xyz,ray));
+}
+#endif
+
+
+vec3 world_ray(vec2 uv) {
+    vec3 v = vec3(mix(eye.fov.x, eye.fov.y, uv.x), mix(eye.fov.z, eye.fov.w, uv.y), -1);
+    return v + 2.0 * cross(eye.rotation.xyz, cross(eye.rotation.xyz, v) + eye.rotation.w * v);
+}
+
+#ifdef PLANAR_DRAW
+// Both terms are linear in the calibrated optical ray on each mesh triangle.
+vec3 planar_hit(vec3 ray, Shape shape) {
+    vec3 rel = eye.origin.xyz - shape.center_radius.xyz;
+    vec3 normal = cross(shape.down_height.xyz, shape.right_width.xyz);
+    float distance = -dot(rel, normal);
+    float denominator = dot(ray, normal);
+    vec3 du = shape.right_width.xyz / shape.right_width.w;
+    vec3 dv = shape.down_height.xyz / shape.down_height.w;
+    vec2 origin_uv = 0.5 + vec2(dot(rel, du), dot(rel, dv));
+    vec2 ray_uv = vec2(dot(ray, du), dot(ray, dv));
+    return sign(distance) * vec3(origin_uv * denominator + distance * ray_uv, denominator);
+}
+#endif
+
+void main() {
+    mat2 rot = mat2(eye.panel_rotation.xy, eye.panel_rotation.zw);
+    gl_Position = vec4(rot * position_red.xy, 0, 1);
+#ifdef SKY_ONLY
+    vec3 red_ray, green_ray, blue_ray;
+#endif
+    red_ray = world_ray(position_red.zw);
+    green_ray = world_ray(green_blue.xy);
+    blue_ray = world_ray(green_blue.zw);
+#ifdef HAS_PANORAMA
+    angular_r=angular(red_ray,horizontal.r);
+    angular_g=angular(green_ray,horizontal.g);
+    angular_b=angular(blue_ray,horizontal.b);
+#endif
+#ifndef OPAQUE_CORE
+    green_uv = green_blue.xy;
+    red_blue_uv = vec4(position_red.zw,green_blue.zw);
+#endif
+#ifdef PROJECTION_DRAW
+    vec4 q=scene.projections[eye.draw.x].rotation;
+    red_projected=project(q,red_ray);
+    green_projected=project(q,green_ray);
+    blue_projected=project(q,blue_ray);
+#endif
+#if (!defined(LAYER_DRAW) || defined(WINDOW_BACKDROP)) && !defined(HAS_CAMERA)
+    sky_radiance = vec3(atmosphere(normalize(red_ray)).r,
+        atmosphere(normalize(green_ray)).g, atmosphere(normalize(blue_ray)).b);
+#endif
+#ifdef DEPTH_BAND
+    Projection p = scene.projections[0];
+    red_depth_ray = band_ray(p, red_ray);
+    green_depth_ray = band_ray(p, green_ray);
+    blue_depth_ray = band_ray(p, blue_ray);
+#endif
+#ifdef WINDOW_BACKDROP
+#ifdef HAS_CAMERA
+    backdrop_r=camera_projection(red_ray);
+    backdrop_g=camera_projection(green_ray);
+    backdrop_b=camera_projection(blue_ray);
+#elif defined(HAS_PANORAMA)
+    backdrop_r=red_ray;
+    backdrop_g=green_ray;
+    backdrop_b=blue_ray;
+#endif
+#endif
+#ifdef PLANAR_DRAW
+    Shape shape = scene.shapes[eye.draw.x];
+    red_ray = planar_hit(red_ray, shape);
+    green_ray = planar_hit(green_ray, shape);
+    blue_ray = planar_hit(blue_ray, shape);
+#endif
+#if defined(HAS_CAMERA) && !defined(WINDOW_BACKDROP)
+    red_ray=camera_projection(red_ray);
+    green_ray=camera_projection(green_ray);
+    blue_ray=camera_projection(blue_ray);
+#endif
+}

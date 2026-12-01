@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use anyhow::{Context, Result, ensure};
+use ash::vk;
+use hyperspace_scene::{
+    Geometry, SurfaceSource,
+    backend::{
+        BlendMode, CompositorBackend, DeviceCapabilityProfile, FieldOfView, FormFactor, Scene, Sky,
+        TrackingDof,
+    },
+    spatial::Frame,
+};
+use std::{ffi::CStr, os::fd::AsRawFd, rc::Rc, sync::Arc};
+use vultra_backend_wivrn::{Backend, Encoder, EncoderRelease, StereoFrame, View};
+use vultra_gpu::{Gpu, ValidationStats, validation_message};
+use xr_component_ipc::DmabufFormat;
+
+struct Device {
+    instance: ash::Instance,
+    debug: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+    device: ash::Device,
+    _entry: ash::Entry,
+    _stats: Arc<ValidationStats>,
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.debug
+                .destroy_debug_utils_messenger(self.messenger, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn intel_device() -> Result<(Rc<Gpu>, Arc<ValidationStats>)> {
+    unsafe {
+        let entry = ash::Entry::load()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+        let instance = entry.create_instance(
+            &vk::InstanceCreateInfo::default()
+                .application_info(&app)
+                .enabled_layer_names(&layers)
+                .enabled_extension_names(&extensions),
+            None,
+        )?;
+        let stats = Arc::new(ValidationStats::default());
+        let debug = ash::ext::debug_utils::Instance::new(&entry, &instance);
+        let messenger = debug.create_debug_utils_messenger(
+            &vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(validation_message))
+                .user_data(Arc::as_ptr(&stats).cast_mut().cast()),
+            None,
+        )?;
+        let device_extensions = [
+            ash::khr::external_memory_fd::NAME,
+            ash::khr::external_semaphore_fd::NAME,
+            ash::ext::external_memory_dma_buf::NAME,
+            ash::ext::image_drm_format_modifier::NAME,
+            ash::ext::queue_family_foreign::NAME,
+        ];
+        let mut selection = None;
+        for physical in instance.enumerate_physical_devices()? {
+            let supported = instance.enumerate_device_extension_properties(physical)?;
+            if !device_extensions.iter().all(|x| {
+                supported
+                    .iter()
+                    .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == *x)
+            }) {
+                continue;
+            }
+            let properties = instance.get_physical_device_properties(physical);
+            if properties.vendor_id != 0x8086 {
+                continue;
+            }
+            if let Some(family) = instance
+                .get_physical_device_queue_family_properties(physical)
+                .iter()
+                .position(|p| p.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            {
+                selection = Some((physical, family as u32));
+                break;
+            }
+        }
+        let (physical, family) = selection
+            .context("Intel device with DMA-BUF and sync_file extensions is unavailable")?;
+        let extensions = device_extensions.map(CStr::as_ptr);
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&[1.])];
+        let features = vk::PhysicalDeviceFeatures::default().dual_src_blend(true);
+        let device = instance.create_device(
+            physical,
+            &vk::DeviceCreateInfo::default()
+                .enabled_features(&features)
+                .enabled_extension_names(&extensions)
+                .queue_create_infos(&queues),
+            None,
+        )?;
+        let queue = device.get_device_queue(family, 0);
+        let (raw_instance, raw_device) = (instance.handle(), device.handle());
+        let owner = Rc::new(Device {
+            instance,
+            debug,
+            messenger,
+            device,
+            _entry: entry,
+            _stats: Arc::clone(&stats),
+        });
+        let result = Gpu::from_display(
+            owner,
+            raw_instance,
+            physical,
+            raw_device,
+            family,
+            queue,
+            1.,
+            true,
+        )?;
+        Ok((result, stats))
+    }
+}
+
+#[derive(Default)]
+struct Readback {
+    frames: usize,
+}
+
+impl Encoder for Readback {
+    fn submit(&mut self, frame: StereoFrame) -> Result<EncoderRelease> {
+        let image = frame.image;
+        assert_eq!(frame.eye_rects, [[0, 0, 64, 64], [64, 0, 64, 64]]);
+        assert_eq!((image.width, image.height, image.modifier), (128, 64, 0));
+        assert_eq!(image.fds.len(), 1);
+        assert_eq!(image.planes.len(), 1);
+        assert_eq!((image.planes[0].index, image.planes[0].fd_index), (0, 0));
+        if let Some(fence) = &frame.acquire {
+            let mut event = libc::pollfd {
+                fd: fence.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut event, 1, 3000) }, 1);
+            assert_ne!(event.revents & libc::POLLIN, 0);
+        }
+        let fd = image.fds[0].as_raw_fd();
+        let plane = &image.planes[0];
+        let length = plane.offset as usize + plane.stride as usize * image.height as usize;
+        let read = unsafe {
+            let start = libc::_IOW::<u64>(u32::from(b'b'), 0);
+            assert_eq!(libc::ioctl(fd, start, &1u64), 0); // DMA_BUF_SYNC_START|READ
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error()).context("map exported linear DMA-BUF");
+            }
+            let pixel = |x: usize, y: usize| {
+                let pos = plane.offset as usize + plane.stride as usize * y + 4 * x;
+                let a: [u8; 4] = std::slice::from_raw_parts(p.cast::<u8>().add(pos), 4)
+                    .try_into()
+                    .unwrap();
+                a
+            };
+            let result = [
+                pixel(0, 0),
+                pixel(127, 63),
+                pixel(32, 32),
+                pixel(96, 32),
+                pixel(23, 32),
+                pixel(87, 32),
+                pixel(43, 32),
+                pixel(107, 32),
+            ];
+            assert_eq!(libc::munmap(p, length), 0);
+            assert_eq!(libc::ioctl(fd, start, &5u64), 0); // DMA_BUF_SYNC_END|READ
+            result
+        };
+        assert_eq!(&read[..2], &[[0; 4]; 2]);
+        if self.frames == 0 {
+            assert_eq!(&read[2..], &[[0; 4]; 6]);
+        } else {
+            assert_eq!(read[2], read[3]);
+            assert!((85..90).contains(&read[2][3]));
+            assert!(read[2][2] > read[2][0]);
+            assert_eq!(&read[4..], &[[0; 4], read[2], read[2], [0; 4]]);
+        }
+        self.frames += 1;
+        eprintln!(
+            "WIVRN_ENCODER_READBACK frame={} rgba_centers_bgra={:?}",
+            self.frames,
+            &read[2..4]
+        );
+        Ok(frame
+            .acquire
+            .map_or(EncoderRelease::Complete, EncoderRelease::Pending))
+    }
+}
+
+#[test]
+#[ignore = "requires an Intel Vulkan render node and VK_LAYER_KHRONOS_validation"]
+fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
+    let fd_before = std::fs::read_dir("/proc/self/fd")?.count();
+    let (gpu, stats) = intel_device()?;
+    let profile = DeviceCapabilityProfile {
+        form_factor: FormFactor::WirelessStreamHmd,
+        tracking_dof: TrackingDof::Six,
+        horizontal: FieldOfView::degrees(90.).unwrap(),
+        vertical: FieldOfView::degrees(90.).unwrap(),
+        supported_blend_modes: vec![BlendMode::AlphaBlend],
+        input_capabilities: Vec::new(),
+    };
+    let views = [-0.032, 0.032].map(|x| View {
+        rotation_xyzw: [0., 0., 0., 1.],
+        position: [x, 0., 0.],
+        fov: [-1., 1., 1., -1.],
+    });
+    let extent = [64, 64];
+    let format = DmabufFormat {
+        fourcc: u32::from_le_bytes(*b"AR24"),
+        modifier: 0,
+        memory_planes: 1,
+    };
+    let mut backend = Backend::new(
+        gpu,
+        extent,
+        format,
+        profile,
+        views,
+        None,
+        Readback::default(),
+    )?;
+    let mut scene = Scene {
+        surfaces: &[],
+        updated_panels: None,
+        theme: Sky::Clear,
+        panorama_visible: false,
+    };
+    backend.present(&scene)?;
+    let glass = Geometry {
+        source: SurfaceSource::AnalyticGlass,
+        id: "visible-panel".into(),
+        frame: Frame {
+            position: [0., 0., -0.25],
+            right: [1., 0., 0.],
+            down: [0., -1., 0.],
+            size: [0.175, 0.175],
+            logical: [60., 60.],
+            curve: 0.,
+        },
+        radius: 0.,
+        rim: 0.,
+        border: 0.,
+        material: 0.,
+        anchor: [0.; 3],
+        group: "test".into(),
+        layer: 0.,
+        tint: [1., 0.4, 0.2, 0.5],
+        controls: [0.; 4],
+    };
+    scene.surfaces = std::slice::from_ref(&glass);
+    backend.present(&scene)?;
+    backend.finish()?;
+    drop(backend);
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = (stats.errors.load(Relaxed), stats.warnings.load(Relaxed));
+    eprintln!(
+        "WIVRN_ENCODER_VALIDATION errors={} warnings={}",
+        counts.0, counts.1
+    );
+    let fd_after = std::fs::read_dir("/proc/self/fd")?.count();
+    assert_eq!(fd_before, fd_after);
+    eprintln!("WIVRN_ENCODER_FD_DELTA {}", fd_after - fd_before);
+    ensure!(counts == (0, 0), "Vulkan validation reported {counts:?}");
+    Ok(())
+}
