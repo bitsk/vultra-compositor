@@ -1,6 +1,7 @@
 use super::native::{Display, Pose};
 use crate::{AetherPreset, AetherUniformBlock, DirectRenderer, Eye, Panorama, Surface, Texture};
-use anyhow::{Context, Result};
+use ag_xrui_schema::theme::{PackagedSkyField, compile_installed_theme};
+use anyhow::{Context, Result, ensure};
 use ash::vk;
 use hyperspace_scene::spatial::Frame;
 use hyperspace_scene::{Geometry, SurfaceSource, backend::*};
@@ -10,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vultra_compositor::{
+    environment::Environment,
     renderer::{AlphaView, DmabufStream, PanelImages, PanoramaTexture, SampledDmabuf},
     timeline,
 };
@@ -34,32 +36,37 @@ pub struct Backend {
     tiles: PanelImages,
     sampled: [Vec<SampledDmabuf>; 2],
     sampler: Sampler,
-    panorama: Option<PanoramaTexture>,
+    panoramas: [Option<PanoramaTexture>; 3],
+    packaged_materials: [Option<AetherUniformBlock>; 3],
+    passthrough_material: AetherUniformBlock,
     camera: Option<crate::qsp1::Camera>,
-    pano_from: f32,
-    pano_to: f32,
+    pano_from: Option<(usize, f32)>,
+    pano_to: Option<usize>,
     pano_changed: Instant,
     previous: AetherUniformBlock,
     next: AetherUniformBlock,
-    selected: Sky,
     changed: Instant,
     pub last_head: Option<([f32; 3], [f32; 4])>,
     still_glass: BTreeMap<String, (Frame, Instant)>,
     pub frames: u64,
 }
 
-fn uniform(sky: Sky) -> AetherUniformBlock {
+fn preset(sky: Sky) -> AetherPreset {
     match sky {
-        Sky::Clear | Sky::Lingtou => {
-            let mut clear = AetherPreset::Qingkong.uniform();
-            clear.sky = [[0.0; 4]; 3];
-            return clear;
-        }
+        Sky::Clear | Sky::Lingtou => AetherPreset::Lingtou,
         Sky::Qingkong => AetherPreset::Qingkong,
         Sky::Liuxia => AetherPreset::Liuxia,
         Sky::Xingye => AetherPreset::Xingye,
     }
-    .uniform()
+}
+
+fn panorama_slot(sky: Sky) -> Option<usize> {
+    match sky {
+        Sky::Qingkong => Some(0),
+        Sky::Liuxia => Some(1),
+        Sky::Xingye => Some(2),
+        Sky::Clear | Sky::Lingtou => None,
+    }
 }
 
 impl Backend {
@@ -121,7 +128,7 @@ impl Backend {
             },
         };
         let tiles = PanelImages::new(Rc::clone(&gpu));
-        let initial = uniform(initial_sky);
+        let initial = preset(initial_sky).uniform();
         let panorama = panorama_path
             .map(|p| PanoramaTexture::load(Rc::clone(&gpu), p))
             .transpose()?;
@@ -130,9 +137,11 @@ impl Backend {
             .transpose()?;
         Ok(Self {
             camera,
-            panorama,
-            pano_from: 0.,
-            pano_to: 0.,
+            panoramas: [panorama, None, None],
+            packaged_materials: [None; 3],
+            passthrough_material: AetherPreset::Lingtou.uniform(),
+            pano_from: None,
+            pano_to: None,
             pano_changed: Instant::now(),
             display,
             gpu,
@@ -144,7 +153,6 @@ impl Backend {
             sampler,
             previous: initial,
             next: initial,
-            selected: initial_sky,
             changed: Instant::now(),
             last_head: None,
             still_glass: BTreeMap::new(),
@@ -155,6 +163,79 @@ impl Backend {
         self.display.drain()?;
         self.streams.release_dmabufs()?;
         self.streams.drain()
+    }
+    pub fn load_panorama(&mut self, sky: Sky, manifest: &std::path::Path) -> Result<()> {
+        let slot = panorama_slot(sky).context("only virtual skies can own a panorama")?;
+        let environment = Environment::load(manifest)?;
+        let theme = manifest.with_file_name("theme.json");
+        let (descriptor, material) =
+            compile_installed_theme(&theme, Some(environment.linear_envelope()))?;
+        ensure!(
+            descriptor.id.as_str() == preset(sky).id(),
+            "Aether theme {} does not match its preset",
+            descriptor.id.as_str()
+        );
+        ensure!(
+            matches!(
+                &descriptor.sky_field,
+                PackagedSkyField::Equirectangular(texture) if texture.sha256 == environment.sha256
+                    && texture.width == environment.width && texture.height == environment.height
+            ),
+            "Aether descriptor and environment disagree on the panorama"
+        );
+        let uniform = with_material(preset(sky), material);
+        self.panoramas[slot] = Some(PanoramaTexture::from_environment(
+            Rc::clone(&self.gpu),
+            environment,
+        )?);
+        self.packaged_materials[slot] = Some(uniform);
+        Ok(())
+    }
+
+    pub fn load_passthrough_material(&mut self, theme: &std::path::Path) -> Result<()> {
+        let (descriptor, material) = compile_installed_theme(theme, None)?;
+        ensure!(
+            descriptor.id.as_str() == AetherPreset::Lingtou.id()
+                && matches!(descriptor.sky_field, PackagedSkyField::Passthrough),
+            "Lingtou requires a passthrough descriptor"
+        );
+        self.passthrough_material = with_material(AetherPreset::Lingtou, material);
+        Ok(())
+    }
+
+    pub fn has_panorama(&self, sky: Sky) -> bool {
+        panorama_slot(sky).is_some_and(|slot| self.panoramas[slot].is_some())
+    }
+
+    pub fn restore_aether(&mut self, scene: &Scene, generated: Option<AetherUniformBlock>) {
+        let uniform = generated.unwrap_or_else(|| self.uniform(scene.theme));
+        self.previous = uniform;
+        self.next = uniform;
+        self.pano_to = panorama_slot(scene.theme).filter(|_| scene.panorama_visible);
+        self.pano_from = self.pano_to.map(|slot| (slot, 1.));
+    }
+
+    fn uniform(&self, sky: Sky) -> AetherUniformBlock {
+        if sky == Sky::Lingtou {
+            return self.passthrough_material;
+        }
+        panorama_slot(sky)
+            .and_then(|slot| self.packaged_materials[slot])
+            .unwrap_or_else(|| preset(sky).uniform())
+    }
+
+    fn panorama_at(&self, now: Instant) -> Option<(usize, f32)> {
+        let t = (now.duration_since(self.pano_changed).as_secs_f32() / 0.6).min(1.);
+        match (self.pano_from, self.pano_to) {
+            (Some((id, weight)), Some(next)) if id == next => {
+                Some((id, weight + (1. - weight) * t))
+            }
+            (Some((id, weight)), None) => Some((id, weight * (1. - t))),
+            (None, Some(id)) => Some((id, t)),
+            (Some((id, weight)), Some(_)) if t < 0.5 => Some((id, weight * (1. - 2. * t))),
+            (Some(_), Some(next)) => Some((next, 2. * t - 1.)),
+            (None, None) => None,
+        }
     }
     fn eyes(&self, poses: [Pose; 2]) -> [Eye; 2] {
         std::array::from_fn(|i| {
@@ -261,18 +342,40 @@ impl Backend {
     }
 }
 
+fn with_material(
+    preset: AetherPreset,
+    material: ag_xrui_schema::theme::CompiledGlass,
+) -> AetherUniformBlock {
+    let mut uniform = preset.uniform();
+    uniform.glass = material.glass;
+    uniform.foreground = material.foreground;
+    uniform.accent = material.accent;
+    uniform.optics[3] = material.inner_shadow_attenuation;
+    uniform
+}
+
 impl CompositorBackend for Backend {
     type Error = anyhow::Error;
     fn capabilities(&self) -> &DeviceCapabilityProfile {
         &self.profile
     }
     fn present(&mut self, scene: &Scene) -> Result<()> {
+        self.present_with_aether(scene, self.uniform(scene.theme))
+    }
+}
+
+impl Backend {
+    pub fn present_with_aether(
+        &mut self,
+        scene: &Scene,
+        next_theme: AetherUniformBlock,
+    ) -> Result<()> {
         let f = self.display.begin()?;
         let slot = f.slot as usize;
         self.renderer.retire(slot)?;
         self.sampled[slot].clear();
         self.tiles.retire(slot);
-        if let Some(pano) = &mut self.panorama {
+        for pano in self.panoramas.iter_mut().flatten() {
             pano.record_upload(f.cmd, slot)?;
         }
         if let Some(panels) = scene.updated_panels {
@@ -287,48 +390,42 @@ impl CompositorBackend for Backend {
         }
         let now = Instant::now();
         let surfaces = self.surfaces(scene.surfaces, now, slot)?;
-        if self.selected != scene.theme {
+        if self.next != next_theme {
             self.previous = self
                 .previous
                 .transition(&self.next, now.duration_since(self.changed));
-            self.next = uniform(scene.theme);
+            self.next = next_theme;
             self.changed = now;
-            self.selected = scene.theme;
         }
         let mut theme = self
             .previous
             .transition(&self.next, now.duration_since(self.changed));
-        let blend_at = |from: f32, to: f32, elapsed: Duration| {
-            from + (to - from) * (elapsed.as_secs_f32() / 0.6).min(1.)
+        let next = if scene.panorama_visible {
+            panorama_slot(scene.theme)
+        } else {
+            None
         };
-        let mut blend = blend_at(
-            self.pano_from,
-            self.pano_to,
-            now.duration_since(self.pano_changed),
-        );
-        let next = f32::from(u8::from(scene.panorama_visible));
         if self.pano_to != next {
-            self.pano_from = blend;
+            self.pano_from = self.panorama_at(now).filter(|(_, weight)| *weight > 0.);
             self.pano_to = next;
             self.pano_changed = now;
-            blend = self.pano_from;
         }
         if scene.theme == Sky::Lingtou {
             // A closed tap or missing recorded pose leaves the real-world background black.
             theme.sky = [[0.; 4]; 3];
+            self.pano_from = None;
         }
-        let panorama = self
-            .panorama
-            .as_ref()
-            .filter(|_| scene.theme != Sky::Lingtou && blend > 0.)
-            .map(|p| Panorama {
+        let panorama = self.panorama_at(now).and_then(|(slot, blend)| {
+            let p = self.panoramas[slot].as_ref().filter(|_| blend > 0.)?;
+            Some(Panorama {
                 texture: Texture {
                     view: p.view(),
                     sampler: p.sampler(),
                 },
                 yaw_radians: p.yaw(),
                 blend,
-            });
+            })
+        });
         let camera_selected = scene.theme == Sky::Lingtou;
         let camera = if let Some(source) = &self.camera {
             source.set_visible(camera_selected);
@@ -441,7 +538,11 @@ impl CompositorBackend for Backend {
             stats.visible,
             self.tiles.bytes_uploaded,
             self.tiles.copy_regions,
-            self.panorama.as_ref().map_or(0, |p| p.bytes_uploaded()),
+            self.panoramas
+                .iter()
+                .flatten()
+                .map(PanoramaTexture::bytes_uploaded)
+                .sum::<u64>(),
             stats.joined_static_patches,
             stats.optical_draws,
             stats.ordered_draws,

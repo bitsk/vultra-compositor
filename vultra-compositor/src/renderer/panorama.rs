@@ -6,8 +6,7 @@ use ash::vk;
 use std::{path::Path, rc::Rc};
 use vultra_gpu::{Buffer, Gpu};
 
-/// The direct scene owns one world-fixed equirectangular image for the session.
-/// Theme transitions change only its blend weight.
+/// A world-fixed equirectangular image with an upload retired by its frame slot.
 pub struct PanoramaTexture {
     image: Atlas,
     sampler: vk::Sampler,
@@ -19,7 +18,10 @@ pub struct PanoramaTexture {
 
 impl PanoramaTexture {
     pub fn load(gpu: Rc<Gpu>, manifest: &Path) -> Result<Self> {
-        let env = Environment::load(manifest)?;
+        Self::from_environment(gpu, Environment::load(manifest)?)
+    }
+
+    pub fn from_environment(gpu: Rc<Gpu>, env: Environment) -> Result<Self> {
         let features = unsafe {
             gpu.instance
                 .get_physical_device_format_properties(gpu.physical, vk::Format::R8G8B8A8_SRGB)

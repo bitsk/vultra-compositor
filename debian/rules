@@ -27,8 +27,3 @@ override_dh_auto_clean:
 
 override_dh_shlibdeps:
 	dh_shlibdeps $(if $(XR_CROSS_LIBDIR),-l$(XR_CROSS_LIBDIR)) -- $(if $(XR_CROSS_SHLIBS),-L$(XR_CROSS_SHLIBS))
-
-# Installed source SDKs are versioned peers in the distribution Cargo registry.
-override_dh_install:
-	dh_install
-	sed -i 's|path = "../protocols"|path = "../xr-protocols-1.0.0"|' debian/librust-xr-component-ipc-dev/usr/share/cargo/registry/xr-component-ipc-1.0.0/Cargo.toml

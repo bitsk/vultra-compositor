@@ -20,20 +20,7 @@ Description: Vultra spatial compositor for the HyperSpace XR desktop
 Package: xr-shell-direct
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, xr-monado-direct, libvulkan1
-Recommends: xr-environment-qingkong
+Recommends: xr-environment-aether
 Description: single-pass direct-display HyperSpace desktop
  Projects spatial windows directly into the display's calibrated optical mesh.
  The session manager selects the desktop and owns its presentation lifetime.
-
-Package: librust-xr-protocols-dev
-Architecture: all
-Depends: ${misc:Depends}
-Description: dependency-free Lumen component protocol definitions
- Role types, wire capabilities and message contracts for XR components.
-
-Package: librust-xr-component-ipc-dev
-Architecture: all
-Depends: ${misc:Depends}, librust-xr-protocols-dev (= ${binary:Version})
-Description: source SDK for local HyperSpace component IPC
- Versioned Rust client, bounded seqpacket metadata, immutable snapshot FD
- helpers and normative primitive types. The Shell owns this interface.

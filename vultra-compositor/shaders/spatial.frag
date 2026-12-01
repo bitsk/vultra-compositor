@@ -79,6 +79,13 @@ void main(){
   float outer=1.-smoothstep(0.,.55+aa,abs(distance));
   rim=outer*mix(.08,.28,lit_edge);
  }else{rim*=clamp(.45+fresnel+spec,0.,1.);}
+ if(float(item_index+1)==view.origin.w){
+  // Illuminate the existing edge with a wide, slow traveling highlight.
+  // Uniform phase changes leave the panel atlas and its glyphs untouched.
+  float wave=.5+.5*cos(6.2831853*(.65*local_uv.x+.35*local_uv.y)-view.environment.w);
+  float edge=1.-smoothstep(0.,.75+aa,abs(distance));
+  rim=max(rim,edge*(.09+(.10+.10*fresnel)*wave*wave));
+ }
  // Both depth passes visit the same panel. Reject the other pass's pixels
  // before the expensive sRGB unpremultiplication. Keep the final exact
  // classification below; a small margin avoids changing threshold edges.

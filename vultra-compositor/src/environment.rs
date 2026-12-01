@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufReader, Cursor},
@@ -19,6 +20,7 @@ struct Manifest {
 #[derive(Deserialize)]
 struct Texture {
     file: String,
+    sha256: String,
     width: u32,
     height: u32,
     colour_space: String,
@@ -43,6 +45,7 @@ struct Space {
 
 pub struct Environment {
     pub id: String,
+    pub sha256: String,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -51,8 +54,10 @@ pub struct Environment {
 
 impl Environment {
     pub fn load(path: &Path) -> Result<Self> {
-        let m: Manifest =
-            serde_json::from_slice(&fs::read(path).context("read environment manifest")?)?;
+        let m: Manifest = serde_json::from_slice(
+            &fs::read(path)
+                .with_context(|| format!("read environment manifest {}", path.display()))?,
+        )?;
         ensure!(
             m.schema == "org.openkylin.xr.environment" && m.schema_version == 1,
             "unsupported environment schema"
@@ -87,7 +92,14 @@ impl Environment {
                 .all(|x| matches!(x, Component::Normal(_))),
             "texture must be relative to the manifest"
         );
-        let bytes = fs::read(path.parent().context("manifest parent")?.join(&t.file))?;
+        let texture_path = path.parent().context("manifest parent")?.join(&t.file);
+        let bytes = fs::read(&texture_path)
+            .with_context(|| format!("read panorama {}", texture_path.display()))?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&bytes)) == t.sha256,
+            "panorama SHA-256 mismatch for {}",
+            texture_path.display()
+        );
         ensure!(
             t.width > 0
                 && t.width <= 16384
@@ -116,10 +128,32 @@ impl Environment {
         };
         Ok(Self {
             id: m.id,
+            sha256: t.sha256,
             width: t.width,
             height: t.height,
             rgba,
             yaw: s.yaw_offset_radians,
+        })
+    }
+
+    /// The min and max of each RGB channel bound every linear-filtered sample.
+    pub fn linear_envelope(&self) -> [[f32; 3]; 2] {
+        let mut extrema = [[u8::MAX; 3], [u8::MIN; 3]];
+        for pixel in self.rgba.chunks_exact(4) {
+            for (index, value) in pixel[..3].iter().copied().enumerate() {
+                extrema[0][index] = extrema[0][index].min(value);
+                extrema[1][index] = extrema[1][index].max(value);
+            }
+        }
+        extrema.map(|rgb| {
+            rgb.map(|value| {
+                let code = f32::from(value) / 255.;
+                if code <= 0.04045 {
+                    code / 12.92
+                } else {
+                    ((code + 0.055) / 1.055).powf(2.4)
+                }
+            })
         })
     }
 }

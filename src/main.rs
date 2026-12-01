@@ -522,6 +522,9 @@ fn render_session(
         options.scale,
     )
     .context("initialize Vulkan renderer and OpenXR eye swapchains")?;
+    if options.components && options.presentation == Presentation::Desktop {
+        renderer.initialize_companion()?;
+    }
     eprintln!("XR_INIT_STAGE=renderer STATUS=complete");
     renderer.set_ui_anchor(summary.ui_anchor.offset());
     summary.initialization_stage = Some("desktop");
@@ -1040,6 +1043,31 @@ fn frame_loop(
         summary
             .render_view_state
             .observe(flags, &views, state.predicted_display_time);
+        let (companion, deictic_target) = if flags.contains(xr::ViewStateFlags::POSITION_VALID)
+            && options.presentation == Presentation::Desktop
+        {
+            let eyes = std::array::from_fn(|eye| {
+                let view = &views[eye];
+                let p = view.pose.position;
+                let q = view.pose.orientation;
+                let f = view.fov;
+                xr_agent_avatar::Eye {
+                    position: [p.x, p.y, p.z],
+                    orientation: [q.x, q.y, q.z, q.w],
+                    fov: [f.angle_left, f.angle_right, f.angle_up, f.angle_down],
+                }
+            });
+            desktop
+                .as_ref()
+                .map_or((None, None), |d| d.agent_companion(eyes))
+        } else {
+            (None, None)
+        };
+        renderer.update_companion(
+            companion,
+            deictic_target,
+            state.predicted_display_time.as_nanos(),
+        );
         let result = renderer.enqueue_stereo(&indices, &views, capture.is_some());
         times[6] = timeline::now();
         let releases: Vec<_> = renderer

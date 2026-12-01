@@ -9,9 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hyperspace_scene::backend::{CompositorBackend, Scene, Sky};
 use hyperspace_wm::desktop::Desktop;
 use std::{
-    fs,
     io::ErrorKind,
-    os::unix::net::UnixDatagram,
     path::PathBuf,
     sync::{
         Arc,
@@ -19,6 +17,7 @@ use std::{
     },
     time::Instant,
 };
+use xr_component_ipc::{AetherPreset, AetherTheme};
 
 fn update_clients(streams: &mut DmabufStream, d: &mut Desktop) -> Result<()> {
     streams.poll_dmabuf()?;
@@ -38,11 +37,11 @@ struct Options {
     validation: bool,
     openxr: bool,
     frames: Option<u64>,
-    control: Option<PathBuf>,
     fifo: Option<i32>,
     single_window: bool,
     clear_background: bool,
     panorama: Option<PathBuf>,
+    aether_environments: Option<PathBuf>,
     camera: Option<PathBuf>,
 }
 impl Options {
@@ -53,11 +52,11 @@ impl Options {
         let mut validation = false;
         let mut openxr = false;
         let mut frames = None;
-        let mut control = None;
         let mut fifo = None;
         let mut single_window = false;
         let mut clear_background = false;
         let mut panorama = None;
+        let mut aether_environments = None;
         let mut camera = None;
         while let Some(arg) = args.next() {
             let mut value = || {
@@ -80,85 +79,32 @@ impl Options {
                     ensure!(n > 0, "frame limit must be positive");
                     frames = Some(n);
                 }
-                "--theme-control" => control = Some(value()?.into()),
                 "--fifo-priority" => fifo = Some(value()?.parse()?),
                 "--single-window" => single_window = true,
                 "--clear-background" => clear_background = true,
                 "--qsp1-config" => camera = Some(value()?.into()),
                 "--panorama" => panorama = Some(value()?.into()),
+                "--aether-environments" => aether_environments = Some(value()?.into()),
                 _ => bail!("unknown argument {arg}"),
             }
         }
+        ensure!(
+            panorama.is_none() || aether_environments.is_none(),
+            "--panorama and --aether-environments select different environment sources"
+        );
         Ok(Self {
             desktop: desktop.context("--desktop-socket is required")?,
             xcb,
             validation,
             openxr,
             frames,
-            control,
             fifo,
             single_window,
             clear_background,
             panorama,
+            aether_environments,
             camera,
         })
-    }
-}
-
-struct Themes {
-    socket: UnixDatagram,
-    path: PathBuf,
-}
-impl Themes {
-    fn bind(path: PathBuf) -> Result<Self> {
-        let socket = UnixDatagram::bind(&path).context("bind theme control socket")?;
-        let this = Self { socket, path };
-        this.socket.set_nonblocking(true)?;
-        Ok(this)
-    }
-    fn poll(
-        &self,
-        sky: &mut Sky,
-        panorama_visible: &mut bool,
-        panorama_loaded: bool,
-        camera_loaded: bool,
-    ) -> Result<()> {
-        let mut buf = [0; 32];
-        loop {
-            match self.socket.recv(&mut buf) {
-                Ok(n) => {
-                    let message = std::str::from_utf8(&buf[..n])?.trim();
-                    if message == "panorama" {
-                        ensure!(
-                            panorama_loaded,
-                            "panorama requested without a loaded manifest"
-                        );
-                        *panorama_visible = true;
-                        continue;
-                    }
-                    *panorama_visible = false;
-                    *sky = match message {
-                        "qingkong" => Sky::Qingkong,
-                        "liuxia" => Sky::Liuxia,
-                        "xingye" => Sky::Xingye,
-                        "lingtou" => {
-                            ensure!(camera_loaded, "lingtou requires a configured QSP1 camera");
-                            Sky::Lingtou
-                        }
-                        name => bail!("unknown Aether theme {name}"),
-                    };
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-}
-impl Drop for Themes {
-    fn drop(&mut self) {
-        if let Err(e) = fs::remove_file(&self.path) {
-            eprintln!("remove theme socket: {e}");
-        }
     }
 }
 
@@ -175,7 +121,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     } else {
         None
     };
-    let mut selected = if o.clear_background {
+    let initial_sky = if o.clear_background {
         Sky::Clear
     } else {
         Sky::Qingkong
@@ -184,9 +130,21 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         display,
         o.panorama.as_deref(),
         o.camera.as_deref(),
-        selected,
+        initial_sky,
         host.is_some(),
     )?;
+    if let Some(root) = o.aether_environments {
+        for (sky, directory) in [
+            (Sky::Qingkong, "qingkong"),
+            (Sky::Liuxia, "liuxia"),
+            (Sky::Xingye, "xingye"),
+        ] {
+            backend.load_panorama(sky, &root.join(directory).join("environment.json"))?;
+        }
+        if o.camera.is_some() {
+            backend.load_passthrough_material(&root.join("lingtou/theme.json"))?;
+        }
+    }
     let feedback = backend.streams.discover_dmabuf()?;
     ensure!(
         o.xcb || feedback.is_some(),
@@ -194,6 +152,27 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     );
     // Binding the component socket advertises that clients can handshake immediately.
     let mut d = Desktop::new(&o.desktop, false)?;
+    if !o.clear_background {
+        let mut supported = vec![AetherPreset::Qingkong];
+        for (sky, theme) in [
+            (Sky::Liuxia, AetherPreset::Liuxia),
+            (Sky::Xingye, AetherPreset::Xingye),
+        ] {
+            if backend.has_panorama(sky) {
+                supported.push(theme);
+            }
+        }
+        if o.camera.is_some() {
+            supported.push(AetherPreset::Lingtou);
+        }
+        d.configure_aether(
+            AetherTheme::Official {
+                id: AetherPreset::Qingkong,
+            },
+            &supported,
+            true,
+        )?;
+    }
     d.single_window_trial = o.single_window;
     d.use_direct_shell_panels();
     d.set_dmabuf_feedback(feedback);
@@ -208,16 +187,17 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         capability.horizontal.as_degrees() as f32,
         capability.vertical.as_degrees() as f32,
     ];
+    let half_fov = host_fov[0] * 0.5;
+    d.observe_view_bounds([-half_fov, half_fov])?;
     if let Some(input) = &host {
         d.host_focus(input.captured())?;
     } else {
         d.set_xr_focus(true);
     }
     d.set_ui_anchor(Some([0.; 3]));
-    let themes = o.control.map(Themes::bind).transpose()?;
-    let mut panorama_visible = o.panorama.is_some();
     let mut last = Instant::now();
     let mut geometry = Vec::new();
+    let mut restore_serial = d.aether_restore_serial();
     // Drivers and signal handling start on normal scheduling. Reset-on-fork also
     // keeps any workers created during rendering out of the real-time class.
     if let Some(priority) = o.fifo {
@@ -247,17 +227,10 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             last = now;
             d.tick()?;
             update_clients(&mut backend.streams, &mut d)?;
-            if let Some(themes) = &themes {
-                themes.poll(
-                    &mut selected,
-                    &mut panorama_visible,
-                    o.panorama.is_some(),
-                    o.camera.is_some(),
-                )?;
-            }
             let mut moved = d.animate(dt);
             if let Some((pos, q)) = backend.last_head {
                 d.observe_horizon_head(pos, q);
+                d.observe_view_bounds([-half_fov, half_fov])?;
                 moved |= d.update_head(pos, q, dt);
             } else {
                 d.invalidate_horizon_head();
@@ -272,17 +245,43 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 geometry = d.panel_poses();
             }
             let scene_len = geometry.len();
-            if let Some(reticle) = host.as_ref().zip(backend.last_head)
+            if let Some(reticle) = host
+                .as_ref()
+                .zip(backend.last_head)
                 .and_then(|(input, pose)| input.reticle(&d, pose))
             {
                 geometry.push(reticle);
             }
-            backend.present(&Scene {
+            let (sky, generated) = match d.aether_theme() {
+                Some(AetherTheme::Generated { block, .. }) => (Sky::Clear, Some(*block)),
+                Some(AetherTheme::Official { id }) => (
+                    match id {
+                        AetherPreset::Qingkong => Sky::Qingkong,
+                        AetherPreset::Liuxia => Sky::Liuxia,
+                        AetherPreset::Xingye => Sky::Xingye,
+                        AetherPreset::Lingtou => Sky::Lingtou,
+                        AetherPreset::Jingtou => unreachable!("additive optics are not advertised"),
+                    },
+                    None,
+                ),
+                None => (initial_sky, None),
+            };
+            let scene = Scene {
                 surfaces: &geometry,
                 updated_panels: changed.map(|_| d.prepared_panels()),
-                theme: selected,
-                panorama_visible,
-            })?;
+                theme: sky,
+                panorama_visible: backend.has_panorama(sky),
+            };
+            let current_restore_serial = d.aether_restore_serial();
+            if restore_serial != current_restore_serial {
+                backend.restore_aether(&scene, generated);
+                restore_serial = current_restore_serial;
+            }
+            if let Some(block) = generated {
+                backend.present_with_aether(&scene, block)?;
+            } else {
+                backend.present(&scene)?;
+            }
             geometry.truncate(scene_len);
         }
         Ok(())

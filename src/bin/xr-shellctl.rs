@@ -42,6 +42,13 @@ fn main() -> Result<()> {
             vec!["core.v1", "debug.v1"]
         } else if matches!(kind.as_str(), "ApplicationFeedback" | "WindowIntent") {
             vec!["core.v1", "window.v1"]
+        } else if matches!(
+            kind.as_str(),
+            "SetAetherPreset" | "GetAetherPresets" | "GetAetherTheme"
+        ) {
+            vec!["core.v1", "aether.v1"]
+        } else if kind == "CompanionSkin" {
+            vec!["core.v1", "companion.v1"]
         } else {
             vec!["core.v1", "snapshot.v1"]
         };

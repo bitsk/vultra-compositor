@@ -11,11 +11,10 @@ mod projection;
 mod qsp1;
 mod scene;
 mod static_islands;
-mod theme;
 #[cfg(test)]
 mod visibility_tests;
 pub use scene::{Eye, IslandPatch, MAX_SURFACES, Panorama, Surface, Texture, VisibilityStats};
-pub use theme::{AetherPreset, AetherUniformBlock};
+pub use xr_component_ipc::{AetherPreset, AetherUniformBlock};
 
 use anyhow::{Context, Result};
 use ash::vk;

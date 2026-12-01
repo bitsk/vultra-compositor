@@ -5,9 +5,11 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+ag-xrui-schema = { path = "../../xr-agxrui-bridge/crates/ag-xrui-schema" }
 anyhow = "1"
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 hyperspace-scene = { path = "../../hyperspace-wm/hyperspace-scene" }
 vultra-gpu = { path = "../vultra-gpu" }
 vultra-compositor = { path = "../vultra-compositor" }
+xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
 libloading = "=0.8.9"

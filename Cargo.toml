@@ -30,6 +30,7 @@ hyperspace-wm = { path = "../hyperspace-wm/hyperspace-wm" }
 hyperspace-scene = { path = "../hyperspace-wm/hyperspace-scene" }
 vultra-compositor = { path = "vultra-compositor" }
 xr-protocols = { path = "../xr-protocols/protocols" }
+xr-agent-avatar = { path = "../xr-agent-avatar" }
 xr-component-ipc = { path = "../xr-protocols/component-ipc" }
 xr-spatial-kit = { version = "=0.2.6", path = "../xr-spatial-kit" }
 libc = "0.2"

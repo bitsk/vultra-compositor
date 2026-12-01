@@ -7,6 +7,7 @@ use openxr as xr;
 use std::{io::Cursor, rc::Rc, sync::Arc};
 use vultra_gpu::{Buffer, Gpu};
 
+mod companion;
 mod dmabuf;
 pub use dmabuf::{AlphaView, DmabufStream, SampledDmabuf, SuspendedBuffers};
 mod panel_images;
@@ -169,6 +170,10 @@ pub struct Renderer {
     pipeline: vk::Pipeline,
     spatial_pipeline: vk::Pipeline,
     opaque_pipeline: vk::Pipeline,
+    companion_draw: Option<companion::CompanionDraw>,
+    companion_pose: Option<xr_agent_avatar::Presentation>,
+    companion_tint: [f32; 3],
+    deictic_rim: [f32; 2],
     #[cfg(feature = "input-avatars")]
     controllers: [Option<xr_input_avatars::Model>; 2],
     controller_states: [crate::hand_state::HandState; 2],
@@ -262,6 +267,14 @@ impl Renderer {
             pipeline: vk::Pipeline::null(),
             spatial_pipeline: vk::Pipeline::null(),
             opaque_pipeline: vk::Pipeline::null(),
+            companion_draw: None,
+            companion_pose: None,
+            companion_tint: match environment.id.as_str() {
+                "liuxia" => [0.70, 0.42, 0.27],
+                "xingye" => [0.25, 0.34, 0.51],
+                _ => [0.47, 0.66, 0.77],
+            },
+            deictic_rim: [0.; 2],
             #[cfg(feature = "input-avatars")]
             controllers: [None, None],
             controller_states: [crate::hand_state::HandState::default(); 2],
@@ -733,6 +746,32 @@ impl Renderer {
     pub fn clear_hands(&mut self) {
         self.hand_joints = [None, None];
     }
+    pub fn initialize_companion(&mut self) -> Result<()> {
+        self.companion_draw = Some(companion::CompanionDraw::new(
+            Rc::clone(&self.gpu),
+            self.pass,
+        )?);
+        Ok(())
+    }
+    pub fn update_companion(
+        &mut self,
+        presence: Option<xr_agent_avatar::Presentation>,
+        target: Option<&str>,
+        xr_nanos: i64,
+    ) {
+        self.companion_pose = presence;
+        self.deictic_rim = target
+            .and_then(|target| {
+                self.geometry
+                    .iter()
+                    .position(|item| item.id.strip_prefix("window:") == Some(target))
+            })
+            .map_or([0.; 2], |index| {
+                let phase =
+                    xr_nanos.rem_euclid(4_000_000_000) as f32 * (std::f32::consts::TAU / 4e9);
+                [index as f32 + 1.0, phase]
+            });
+    }
     pub fn update_hands(&mut self, joints: [Option<xr::HandJointLocations>; 2]) -> Result<()> {
         self.hand_joints = joints;
         #[cfg(feature = "input-avatars")]
@@ -977,11 +1016,11 @@ impl Renderer {
                 self.yaw.cos(),
                 self.yaw.sin(),
                 if self.passthrough_active { 1.0 } else { 0.0 },
-                eye_index as f32,
+                self.deictic_rim[1],
                 view.pose.position.x,
                 view.pose.position.y,
                 view.pose.position.z,
-                0.0,
+                self.deictic_rim[0],
             ];
             let bytes = std::slice::from_raw_parts(constants.as_ptr() as *const u8, 64);
             d.cmd_push_constants(
@@ -1108,6 +1147,17 @@ impl Renderer {
                 }
             }
             record("controller_rays");
+            if matches!(pass, DrawPass::All)
+                && let (Some(draw), Some(pose)) = (&self.companion_draw, self.companion_pose)
+            {
+                let tint = if self.passthrough_active {
+                    [0.54, 0.68, 0.72]
+                } else {
+                    self.companion_tint
+                };
+                draw.record(self.cmd, view, pose, tint);
+            }
+            record("agent_companion");
             d.cmd_end_render_pass(self.cmd);
             if let Some(buffer) = &readback {
                 d.cmd_pipeline_barrier(
@@ -1311,6 +1361,7 @@ impl Drop for Renderer {
             self.eyes.clear();
             self.dmabufs.external.clear();
             self.dmabufs.ownership_batches.clear();
+            self.companion_draw = None;
             #[cfg(feature = "input-avatars")]
             {
                 self.hand_models = [None, None];

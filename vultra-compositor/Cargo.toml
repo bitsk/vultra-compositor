@@ -10,6 +10,7 @@ build = "../compile-shaders.rs"
 input-avatars = ["dep:xr-input-avatars"]
 
 [dependencies]
+xr-agent-avatar = { path = "../../xr-agent-avatar" }
 xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
 vultra-gpu = { path = "../vultra-gpu" }
 xr-input-avatars = { path = "../../xr-input-avatars", optional = true }
@@ -21,3 +22,4 @@ openxr = "=0.22.0"
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
