@@ -47,6 +47,7 @@ impl Seat {
             .replace(at)
             .map_or(0., |t| (at.saturating_sub(t) as f32 * 1e-9).min(0.1));
         let now = vultra_compositor::timeline::now() as u64;
+        let observed = samples.iter().flatten().count();
         let samples =
             samples.map(|sample| sample.filter(|r| desktop.focused && r.expires_ns > now));
         let available = samples.iter().flatten().any(|r| r.controls_valid != 0);
@@ -57,7 +58,8 @@ impl Seat {
                 desktop.detach_trusted_controller_seat()?;
             }
             self.attached = available;
-            eprintln!("DIRECT_PHYSICAL_SEAT available={available}");
+            eprintln!("DIRECT_PHYSICAL_SEAT available={available} observed={observed} fresh={} dispatch_us={}",
+                samples.iter().flatten().count(), now.saturating_sub(at) / 1000);
         }
         let mut back = false;
         for (i, sample) in samples.iter().enumerate() {

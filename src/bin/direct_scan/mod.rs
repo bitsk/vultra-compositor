@@ -17,7 +17,6 @@ struct Feedback {
     settled_aether: Option<u64>,
     dim_environment: Option<bool>,
     head: Option<([f32; 3], [f32; 4])>,
-    inputs: Vec<(u64, physical_select::Samples)>,
     avatar: Option<xr_agent_avatar::Presentation>,
     imports: Vec<(String, Result<(), String>)>,
 }
@@ -90,6 +89,7 @@ fn produce(
     initial: Sky,
     fov: [f32; 2],
     requests: Receiver<Feedback>,
+    input: Receiver<Vec<(u64, physical_select::Samples)>>,
     replies: SyncSender<Snapshot>,
 ) -> Result<()> {
     let mut d = desktop(o, feedback, supported)?;
@@ -112,7 +112,27 @@ fn produce(
     let mut last = Instant::now();
     let mut geometry = Vec::new();
     let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
-    for fb in requests {
+    let mut rays = [None; 2];
+    loop {
+        let batch = input.try_recv().ok();
+        let fb = match requests.try_recv() {
+            Ok(fb) => Some(fb),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => None,
+        };
+        let has_batch = batch.is_some();
+        if let Some(batch) = batch {
+            // While ATW retains a scene, still consume focus acknowledgements,
+            // press/release edges and drag motion on the desktop owner.
+            d.tick()?;
+            for (at, samples) in batch {
+                physical.poll_samples(&mut d, at, samples)?;
+                rays = samples;
+            }
+        } else if fb.is_none() {
+            std::thread::park();
+        }
+        let Some(fb) = fb else { continue };
         let now = Instant::now();
         let dt = (now - last).as_secs_f32();
         last = now;
@@ -122,7 +142,7 @@ fn produce(
         if let Some(dim) = fb.dim_environment { d.set_passthrough_dim(dim); }
         if let Some(revision) = fb.settled_aether { d.finish_aether_transition(revision); }
         d.observe_cognitive_avatar(fb.avatar);
-        d.tick()?;
+        if !has_batch { d.tick()?; }
         let mut moved = d.animate(dt);
         if let Some((pos, q)) = fb.head {
             d.observe_horizon_head(pos, q);
@@ -135,10 +155,6 @@ fn produce(
             seat.poll(&mut d, dt)?;
         } else if let Some(host) = &mut host {
             host.poll(&mut d, fb.head, fov)?;
-        } else {
-            for &(at, samples) in &fb.inputs {
-                physical.poll_samples(&mut d, at, samples)?;
-            }
         }
         let changed = d
             .panels(xr_shell_raster::rasterize, false)?
@@ -206,7 +222,7 @@ fn produce(
             aether_revision: d.aether_revision(),
             visuals: if o.replay.is_none() { d.controller_visuals } else { 0 },
             controller_hits: std::array::from_fn(|i| {
-                let ray = fb.inputs.last()?.1[i]?;
+                let ray = rays[i]?;
                 d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
             }),
             geometry: snapshot,
@@ -243,29 +259,30 @@ pub(super) fn run(
 ) -> Result<()> {
     let window = o.xcb.then(|| display.xcb_window()).transpose()?;
     let (requests, reader) = mpsc::sync_channel(1);
+    let (input, batches) = mpsc::sync_channel(1);
     let (writer, replies) = mpsc::sync_channel(1);
     std::thread::scope(|scope| -> Result<()> {
         let worker = std::thread::Builder::new()
             .name("XR scene producer".into())
             .spawn_scoped(scope, || {
                 produce(
-                    &o, feedback, &supported, window, initial, fov, reader, writer,
+                    &o, feedback, &supported, window, initial, fov, reader, batches, writer,
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        let tick = |backend: &Backend, imports, settled_aether, inputs| Feedback {
+        let tick = |backend: &Backend, imports, settled_aether| Feedback {
             settled_aether,
             dim_environment: backend.dim_environment,
             head: backend.last_head,
             avatar: backend.last_companion(),
             imports,
-            inputs,
         };
         let result = (|| -> Result<()> {
             set_scheduler(o.fifo)?;
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
             let mut inputs = Vec::new();
-            requests.send(tick(&backend, Vec::new(), None, Vec::new()))?;
+            requests.send(tick(&backend, Vec::new(), None))?;
+            worker.thread().unpark();
             let mut scene = replies.recv()?;
             let mut revision = 1u64;
             let mut pending = None;
@@ -296,9 +313,15 @@ pub(super) fn run(
                     }
                     let samples = std::array::from_fn(|i| backend.last_head.and_then(|_| display.controller_ray(i as u32)));
                     inputs.push((at, samples));
+                    match input.try_send(std::mem::take(&mut inputs)) {
+                        Ok(()) => worker.thread().unpark(),
+                        Err(mpsc::TrySendError::Full(batch)) => inputs = batch,
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
                 }
                 if ready {
-                    requests.send(tick(&backend, acks, settled_aether, std::mem::take(&mut inputs)))?;
+                    requests.send(tick(&backend, acks, settled_aether))?;
+                    worker.thread().unpark();
                 }
                 let panels = scene
                     .pixels
@@ -374,6 +397,7 @@ pub(super) fn run(
             Ok(())
         })();
         drop(requests);
+        worker.thread().unpark();
         drop(replies);
         let drained = backend.finish();
         let worker = worker

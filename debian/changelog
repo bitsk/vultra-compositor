@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen10) unstable; urgency=medium
+
+  * Dispatch physical input independently while scanout retains a scene for reprojection.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 22:52:29 +0800
+
 xr-shell (0.3.28+lumen9) unstable; urgency=medium
 
   * Route physical controller actions on every native scan through the desktop input seat.
