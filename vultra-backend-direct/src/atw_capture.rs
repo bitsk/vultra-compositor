@@ -57,8 +57,8 @@ impl Capture {
         let mut fields = spec.split_whitespace();
         let requested = fields.next().unwrap_or("");
         ensure!(
-            matches!(requested, "warp" | "scene"),
-            "capture request needs scene or warp"
+            matches!(requested, "scan" | "warp" | "scene"),
+            "capture request needs scan, scene or warp"
         );
         let min_angle = fields
             .next()
@@ -76,7 +76,7 @@ impl Capture {
             .sum::<f64>()
             .sqrt();
         let angle = 2. * sine.atan2(f64::from(delta[3]).abs()).to_degrees();
-        if mode != requested || angle < min_angle {
+        if (requested != "scan" && mode != requested) || angle < min_angle {
             return Ok(());
         }
         let extent = display.info.extent;

@@ -190,6 +190,7 @@ mod tests {
         assert!(camera_x[0].abs() < 1e-6 && (camera_x[2] + 1.).abs() < 1e-6);
         assert!((camera_z[0] + 1.).abs() < 1e-6 && camera_z[2].abs() < 1e-6);
         let camera = StereoCamera {
+            dim: false,
             texture: Texture {
                 view: vk::ImageView::null(),
                 sampler: vk::Sampler::null(),

@@ -66,7 +66,49 @@ impl Source {
                 && shift <= distance_m * distance_m
         })
     }
+
 }
+
+/// Compare the cyclopean neck pivots so the rotated eye offsets, including
+/// half the IPD, do not look like translational disocclusion.
+pub(super) fn within_turn(previous: &[Pose; 2], current: &[Pose; 2]) -> bool {
+    fn pivot(eyes: &[Pose; 2]) -> [f32; 3] {
+        let [x, y, z, w] = eyes[0].rotation;
+        let back = [
+            2. * (x * z + w * y),
+            2. * (y * z - w * x),
+            1. - 2. * (x * x + y * y),
+        ];
+        std::array::from_fn(|i| (eyes[0].position[i] + eyes[1].position[i]) * 0.5 + 0.10 * back[i])
+    }
+    let turn = relative(previous[0].rotation, current[0].rotation);
+    let pivot_shift = pivot(previous).into_iter().zip(pivot(current))
+        .map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+    turn[3].abs() >= 12_f32.to_radians().cos() && pivot_shift <= 0.025_f32.powi(2)
+}
+
+#[cfg(test)]
+mod neck_tests {
+    use super::*;
+
+    #[test]
+    fn neck_turn_reuses_history_while_translation_and_large_disocclusions_do_not() {
+        fn eyes(degrees: f32, lean: f32) -> [Pose; 2] {
+            let a = degrees.to_radians();
+            let (s, c) = (a * 0.5).sin_cos();
+            [-0.032, 0.032].map(|ipd| Pose {
+                rotation: [0., s, 0., c],
+                position: [lean + ipd * a.cos() - 0.10 * a.sin(), 0.,
+                    0.10 * (1. - a.cos()) - ipd * a.sin()],
+            })
+        }
+        let forward = eyes(0., 0.);
+        assert!(within_turn(&forward, &eyes(18., 0.)));
+        assert!(!within_turn(&forward, &eyes(18., 0.04)));
+        assert!(!within_turn(&forward, &eyes(30., 0.)));
+    }
+}
+
 impl HistoryImage {
     fn new(gpu: &Rc<Gpu>, extent: vk::Extent2D, format: vk::Format) -> Result<Self> {
         let mut h = Self {

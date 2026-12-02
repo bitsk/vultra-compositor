@@ -855,7 +855,7 @@ impl DirectRenderer {
                         &mut scene, eye, &region.surfaces, &region.bounds,
                     );
                 }
-                if self.scene_optimizations && !self.graphics.atw && p == 0 && ordered && !backdrop {
+                if self.scene_optimizations && p == 0 && ordered && !backdrop {
                     for (i, surface) in region.surfaces.iter().enumerate() {
                         stats.constant_field_pixels += grid.certify_colour(&mut scene, i, eye, surface);
                     }
@@ -1013,7 +1013,7 @@ impl DirectRenderer {
                         -1
                     };
                     let params = [source as i32, rank, 0, mark];
-                    if self.scene_optimizations && !self.graphics.atw && cores && rank < 0
+                    if self.scene_optimizations && p == 0 && ordered && rank < 0
                         && matches!(pipelines[i], 4 | 10 | 22)
                         && let Some(rect) = grid.solid_scissor(eye, &region.surfaces[i], scissor)
                     {
@@ -1210,8 +1210,7 @@ impl DirectRenderer {
                 device.cmd_push_constants(cmd, layout, stages, 64, bytes(&d.params));
                 device.cmd_set_scissor(cmd, 0, &[clip]);
                 let mut range = (d.first, d.count);
-                if self.producer_clip.is_some()
-                    && let Some(rows) = self.panel_ranges.as_ref().map(|r| &r[eye_index])
+                if let Some(rows) = self.panel_ranges.as_ref().map(|r| &r[eye_index])
                 {
                     let (base, total) = rows.full();
                     if d.first >= base && d.first + d.count <= base + total {

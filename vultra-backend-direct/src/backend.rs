@@ -55,6 +55,7 @@ pub struct Backend {
     capture: Option<crate::atw_capture::Capture>,
     focus_id: Option<String>,
     scene_ready: bool,
+    last_native_latch: i64,
     revision: u64,
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
@@ -130,7 +131,7 @@ impl Backend {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .anisotropy_enable(gpu.anisotropy > 1.)
-            .max_anisotropy(gpu.anisotropy.max(1.))
+            .max_anisotropy(gpu.anisotropy.clamp(1., 4.))
             .max_lod(vk::LOD_CLAMP_NONE);
         let sampler = Sampler {
             handle: unsafe { gpu.device.create_sampler(&policy, None)? },
@@ -177,6 +178,7 @@ impl Backend {
             projection_budget: Default::default(),
             focus_id: None,
             scene_ready: true,
+            last_native_latch: 0,
             revision: 0,
             camera,
             panoramas: [panorama, None, None],
@@ -619,6 +621,7 @@ impl Backend {
         self.renderer.atw_focus = focus.and_then(|s| Some((s.frame, s.texture?.view)));
         let mut fresh = None;
         let mut warped = None;
+        let mut reuse_fallback = false;
         let mut band_report = None;
         let mut projection_band = None;
         let mut warp_stats = crate::atw::WarpStats::default();
@@ -646,18 +649,27 @@ impl Backend {
                     && old.presentation.map(|p| (p.model, p.halo_progress))
                         == companion.map(|p| (p.model, p.halo_progress))
             });
-            let produce = self.job.is_none()
+            // A desktop that became cheap (for example when turning away from a
+            // window) must not be stuck using the last expensive full-frame cost.
+            // Sample its native cost again after a change in viewing direction.
+            let refresh_estimate = projections.is_none()
+                && !camera_selected
+                && mature.is_some_and(|(old, _)| !old.near(&poses, 0.5, 0.002))
+                && latch_ns - self.last_native_latch >= 250_000_000;
+            let produce = !refresh_estimate && self.job.is_none()
                 && self.scene_ready
                 && !static_source
-                && full_cost > physical * 3 / 4;
+                && full_cost > physical * 9 / 10;
             let reuse = mature.filter(|(old, _)| {
                 old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
                     && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
-                    && old.near(&poses, 6., 0.010)
+                    && crate::atw::within_turn(&old.poses, &poses)
                     && (static_source || self.job.is_some() || !self.scene_ready || produce)
             });
+            reuse_fallback = reuse.is_none() && mature.is_some()
+                && (self.job.is_some() || !self.scene_ready || produce);
             let capturing = reuse.is_none() || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
@@ -684,8 +696,8 @@ impl Backend {
             };
             let stats = if let Some((old, view)) = reuse {
                 if produce {
-                    let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
-                        .clamp(4, 24) as u32;
+                    let count = ((full_cost.saturating_mul(3) + physical - 1) / physical)
+                        .clamp(2, 24) as u32;
                     let count = if projections.is_some() {
                         self.projection_budget.band_count(physical).max(count)
                     } else {
@@ -766,33 +778,35 @@ impl Backend {
                 }
                 // Planning and recording a source strip can cross several
                 // tracker packets. Sample again immediately before the scan draw.
+                let mut warp_pose = poses;
                 if band_report.is_some() {
                     let (latest_flags, latest) = self.display.latch()?;
-                    flags = latest_flags;
-                    scan_poses = latest.filter(|p| old.near(p, 6., 0.010));
-                    latch_ns = timeline::now();
+                    // The first latch already certified this scan. A missing second
+                    // packet must not invalidate it or discard the completed strip.
+                    if let Some(pose) = latest {
+                        flags = latest_flags;
+                        warp_pose = pose;
+                        scan_poses = Some(pose);
+                        latch_ns = timeline::now();
+                    }
                     let sample = self.display.scanout()?;
                     let status = scan.as_mut().unwrap();
                     status.sensor_sample_ns = sample.sensor_sample_ns;
                     status.tracker_packets = sample.tracker_packets;
                 }
-                if let Some(latest) = scan_poses {
-                    let latest_eyes = self.eyes(latest);
-                    begin(true);
-                    warp_stats = self.renderer.warp(
-                        f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
-                        focus.as_ref(), extent,
-                    )?;
-                    warped = Some(old);
-                    warp_stats.scan
-                } else {
-                    begin(false);
-                    crate::VisibilityStats::default()
-                }
+                let latest_eyes = self.eyes(warp_pose);
+                begin(true);
+                warp_stats = self.renderer.warp(
+                    f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
+                    focus.as_ref(), extent,
+                )?;
+                warped = Some(old);
+                warp_stats.scan
             } else {
                 self.job = None;
                 self.display.hold_inputs(false);
                 fresh = Some(source);
+                self.last_native_latch = latch_ns;
                 self.renderer
                     .record(
                         f.cmd,
@@ -852,7 +866,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -887,6 +901,7 @@ impl Backend {
                         .atan2(q[3].abs()))
                     .to_degrees()
                 }),
+                u8::from(reuse_fallback),
                 u8::from(self.renderer.atw_focus.is_some()),
                 warp_stats.focus_pixels[0],
                 warp_stats.focus_pixels[1],
