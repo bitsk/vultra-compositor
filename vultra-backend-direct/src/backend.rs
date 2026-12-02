@@ -733,12 +733,19 @@ impl Backend {
             // coverage, shader cost and GPU clock can all change during a
             // turn. Only start a probe between complete immutable generations.
             let focus_visible = focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)));
+            // A near-budget desktop may recover before the next long probe:
+            // transient load and the GPU governor both change while warping.
+            let probe_after = if !focus_visible || full_cost <= physical + physical / 8 {
+                physical * 12
+            } else {
+                800_000_000
+            };
             let refresh_estimate = self.job.is_none()
                 && self.scene_ready
                 && projections.is_none()
                 && !camera_selected
                 && mature.is_some_and(|(old, _)| !old.near(&poses, 0.10, 0.0003))
-                && latch_ns - self.last_native_latch >= if focus_visible { 800_000_000 } else { 250_000_000 };
+                && latch_ns - self.last_native_latch >= probe_after;
             // The scene worker owns UI changes, not head motion. Its latest
             // immutable scene can be drawn natively from fresh 6DoF eye poses
             // while the next UI tick is still running.

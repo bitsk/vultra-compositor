@@ -503,7 +503,7 @@ impl Atw {
             return self.last_scene_gpu_ns <= period * 3 / 4;
         }
         self.last_scene_gpu_ns < period
-            && self.last_scene_gpu_ns.min(self.previous_scene_gpu_ns) <= period * 7 / 8
+            && self.last_scene_gpu_ns.min(self.previous_scene_gpu_ns) <= period * 15 / 16
     }
     pub fn submitted_native(&mut self, frame: i64) {
         self.native_submissions[frame.rem_euclid(8) as usize] = Some(frame);
