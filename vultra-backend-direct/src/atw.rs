@@ -3,7 +3,7 @@
 //! populate this ring. A reprojected frame is never used as its own source.
 use crate::atw_optics::{DIM, inverse};
 use crate::{
-    DirectRenderer, Eye, Surface, Texture, bytes,
+    DirectRenderer, Eye, Panorama, Surface, Texture, bytes,
     native::{Display, Pose, Scanout},
 };
 use anyhow::{Result, ensure};
@@ -660,6 +660,8 @@ struct WarpUniform {
     offset: [f32; 4],
     origin: [f32; 4],
     grid: [i32; 4],
+    sky: [f32; 4],
+    sky_colours: [[f32; 4]; 3],
 }
 #[derive(Default)]
 pub(crate) struct WarpStats {
@@ -782,7 +784,8 @@ impl DirectRenderer {
         view: vk::ImageView,
         atw: &mut Atw,
         focus: Option<&Surface>,
-
+        panorama: Option<Panorama>,
+        theme: &crate::AetherUniformBlock,
         extent: vk::Extent2D,
     ) -> Result<WarpStats> {
         let mut stats = WarpStats::default();
@@ -818,6 +821,8 @@ impl DirectRenderer {
             let height = rect.extent.height as f32;
             let focus = focus.filter(|f| f.texture.is_some() && Some(f.frame) == source.focus);
             let mut u = WarpUniform {
+                sky: [panorama.map_or(0., |p| p.blend), panorama.map_or(0., |p| p.yaw_radians), theme.optics[0], theme.optics[1]],
+                sky_colours: theme.sky,
                 delta: relative(source.poses[i].rotation, eye.rotation),
                 rotation: eye.rotation,
                 fov: eye.fov,
@@ -926,6 +931,7 @@ impl DirectRenderer {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             };
             let cache = [info(history)];
+            let sky = [info(panorama.map_or(history, |p| p.texture))];
             let lut = [info(optics)];
             let original = [info(focus.and_then(|s| s.texture).unwrap_or(history))];
             let write = |binding, ty| {
@@ -937,6 +943,7 @@ impl DirectRenderer {
             let writes = [
                 write(0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&ub),
                 write(9, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&vb),
+                write(11, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sky),
                 write(10, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&lut),
                 write(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&cache),
                 write(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&original),

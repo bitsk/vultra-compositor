@@ -6,7 +6,7 @@ layout(set=0,binding=10) uniform sampler2D inverse_optics;
 layout(set=0,binding=0,std140) uniform Warp {
     vec4 delta, rotation, fov, panel_rotation, eye_rect;
     vec4 focus_right, focus_down, focus_offset, origin;
-    ivec4 grid;
+    ivec4 grid; vec4 sky; vec4 sky_colours[3];
 } warp;
 layout(location=0) out vec2 history_uv[3];
 #ifdef FOCUS_OVERLAY
@@ -14,6 +14,7 @@ layout(location=3) out vec3 focus_uv[3];
 layout(location=6) out vec2 lens_uv[3];
 #else
 layout(location=3) out vec3 coverage;
+layout(location=4) out vec2 lens_uv[3];
 #endif
 vec3 rotate_ray(vec4 q,vec3 v) { return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
 vec2 inverse_mesh(int channel,vec2 uv) {
@@ -27,9 +28,7 @@ void main() {
     vec2 optical_uv[3]=vec2[3](position_red.zw,green_blue.xy,green_blue.zw);
     for(int c=0;c<3;c++) {
         vec2 uv=optical_uv[c];
-#ifdef FOCUS_OVERLAY
         lens_uv[c]=uv;
-#endif
         vec3 ray=vec3(mix(warp.fov.xz,warp.fov.yw,uv),-1.);
 #ifndef FOCUS_ONLY
         vec3 old=rotate_ray(warp.delta,ray);
@@ -41,6 +40,7 @@ void main() {
 #ifndef FOCUS_OVERLAY
         vec2 old_uv=history_uv[c];
         vec2 edges=min(min(uv,1.-uv),min(old_uv,1.-old_uv));
+        edges=min(edges,min(target,1.-target));
         coverage[c]=min(edges.x,edges.y);
         // Interpolate displacement only. Clamping a vertex to half a texel
         // would shift all fragments of its adjacent optical cells.

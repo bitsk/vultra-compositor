@@ -7,7 +7,7 @@ layout(set=0,binding=3) uniform sampler2D original_focus;
 layout(set=0,binding=0,std140) uniform Warp {
     vec4 delta, rotation, fov, panel_rotation, eye_rect;
     vec4 focus_right, focus_down, focus_offset, origin;
-    ivec4 grid;
+    ivec4 grid; vec4 sky; vec4 sky_colours[3];
 } warp;
 layout(location=0) out vec4 colour;
 float component(int c,vec3 p){

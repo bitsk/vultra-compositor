@@ -114,8 +114,8 @@ void main() {
     blue_projected=project(q,blue_ray);
 #endif
 #if (!defined(LAYER_DRAW) || defined(WINDOW_BACKDROP)) && !defined(HAS_CAMERA)
-    sky_radiance = vec3(atmosphere(normalize(red_ray)).r,
-        atmosphere(normalize(green_ray)).g, atmosphere(normalize(blue_ray)).b);
+    sky_radiance = vec3(atmosphere(normalize(red_ray),scene.sky,scene.optics.xy,scene.settings.y).r,
+        atmosphere(normalize(green_ray),scene.sky,scene.optics.xy,scene.settings.y).g, atmosphere(normalize(blue_ray),scene.sky,scene.optics.xy,scene.settings.y).b);
 #endif
 #ifdef DEPTH_BAND
     Projection p = scene.projections[0];

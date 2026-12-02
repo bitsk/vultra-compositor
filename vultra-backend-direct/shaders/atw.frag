@@ -8,8 +8,9 @@ layout(location=6) in vec2 lens_uv[3];
 layout(set=0,binding=0,std140) uniform Warp {
     vec4 delta, rotation, fov, panel_rotation, eye_rect;
     vec4 focus_right, focus_down, focus_offset, origin;
-    ivec4 grid;
+    ivec4 grid; vec4 sky; vec4 sky_colours[3];
 } warp;
+#include "atw_disocclusion.glsl"
 layout(set=0,binding=1) uniform sampler2D history;
 layout(set=0,binding=3) uniform sampler2D original_focus;
 layout(location=0) out vec4 colour;
@@ -61,7 +62,7 @@ void main() {
                 if (t.a==1.) rgb[c]=premult_channel(t[c],1.,warp.grid.w);
             }
         }
-        if (!unity && (!inside(old) || !inside(lens_uv[c]))) rgb[c]=0.;
+        if (!unity && (!inside(old) || !inside(lens_uv[c]))) rgb[c]=visible_sky(c,lens_uv[c]);
     }
     colour=vec4(rgb,1.);
 }

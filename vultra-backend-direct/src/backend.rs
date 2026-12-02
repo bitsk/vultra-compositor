@@ -802,7 +802,7 @@ impl Backend {
                 begin(true);
                 warp_stats = self.renderer.warp(
                     f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
-                    focus.as_ref(), extent,
+                    focus.as_ref(), panorama, &theme, extent,
                 )?;
                 warped = Some(old);
                 warp_stats.scan

@@ -132,6 +132,13 @@ impl Graphics {
         if atw {
             bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
+                    .binding(11)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            );
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
                     .binding(10)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
@@ -437,7 +444,7 @@ impl Slot {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (capacity * usize::from(graphics.atw)
+                descriptor_count: (2 * capacity * usize::from(graphics.atw)
                     + capacity
                         * if graphics.depth_sampler == vk::Sampler::null() {
                             2
