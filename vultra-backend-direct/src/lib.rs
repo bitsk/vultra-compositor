@@ -14,6 +14,7 @@ pub use native::{ControllerRay, Display};
 mod optical_tiles;
 pub use optical_indices::OpticalIndices;
 mod projection;
+mod projection_budget;
 mod qsp1;
 mod scene;
 mod static_islands;
@@ -468,7 +469,19 @@ struct OpticalDraw {
     count: u32,
 }
 
+#[derive(Clone)]
+struct DrawPlan {
+    stats: VisibilityStats,
+    plans: [Vec<OpticalDraw>; 2],
+    camera_window: [Option<vk::Rect2D>; 2],
+    covers: [Vec<(usize, vk::Rect2D)>; 2],
+}
+
 pub struct DirectRenderer {
+    // A descriptor pool and its uniforms belong to one retired display slot.
+    // A producer generation retains all scene inputs until its last strip.
+    producer_plans: [Option<(i64, DrawPlan)>; SLOTS],
+    producer_generation: Option<i64>,
     graphics: Graphics,
     vertices: Buffer,
     indices: Buffer,
@@ -617,6 +630,8 @@ impl DirectRenderer {
         } else {Vec::new()};
         Ok(Self {
             producer_clip:None,warp_slots,
+            producer_plans: Default::default(),
+            producer_generation: None,
             graphics,
             vertices,
             indices,
@@ -662,20 +677,12 @@ impl DirectRenderer {
         if let Some(w)=self.warp_slots.get(slot){
             unsafe{w.gpu.device.reset_descriptor_pool(w.pool,vk::DescriptorPoolResetFlags::empty())?;}
         }
-        let slot = &self.slots[slot];
-        unsafe {
-            slot.gpu
-                .device
-                .reset_descriptor_pool(slot.pool, vk::DescriptorPoolResetFlags::empty())?;
-        }
         Ok(())
     }
 
-    /// The owner retires this slot's fence before reuse and retains image views,
-    /// samplers and imported memory through completion of its submitted draw.
-    pub(crate) fn record(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_plan(
         &mut self,
-        cmd: vk::CommandBuffer,
         slot: usize,
         eyes: &[Eye; 2],
         surfaces: &[Surface],
@@ -683,9 +690,7 @@ impl DirectRenderer {
         panorama: Option<Panorama>,
         projections: Option<&ProjectionFrame>,
         camera: Option<&qsp1::StereoCamera>,
-        extent: vk::Extent2D,
-        begin: impl FnOnce(bool),
-    ) -> Result<VisibilityStats> {
+    ) -> Result<DrawPlan> {
         let (visible, mut stats) = Scene::visible(eyes, surfaces);
         let regions = [
             self.grids[0].regions(
@@ -711,6 +716,7 @@ impl DirectRenderer {
             *slot = Slot::new(&self.graphics, capacity.next_power_of_two())?;
         }
         let device = &self.graphics.gpu.device;
+        unsafe { device.reset_descriptor_pool(slot.pool, vk::DescriptorPoolResetFlags::empty())?; }
         let layouts = vec![self.graphics.descriptors; capacity];
         let sets = unsafe {
             device.allocate_descriptor_sets(
@@ -741,8 +747,6 @@ impl DirectRenderer {
             })
             .collect();
         unsafe { device.update_descriptor_sets(&writes, &[]) };
-        let layout = self.graphics.layout;
-        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let bind = |set: vk::DescriptorSet, binding, texture: Texture| {
             let image = [vk::DescriptorImageInfo::default()
                 .image_view(texture.view)
@@ -759,10 +763,6 @@ impl DirectRenderer {
                 );
             }
         };
-        unsafe {
-            device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle], &[0]);
-            device.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
-        }
         let mut next = 0;
         let mut plans: [Vec<OpticalDraw>; 2] = Default::default();
         let mut camera_window = [None; 2];
@@ -1073,6 +1073,43 @@ impl DirectRenderer {
                 }
             }
         }
+        Ok(DrawPlan { stats, plans, camera_window, covers })
+    }
+
+    /// The owner retires this slot's fence before reuse and retains image views,
+    /// samplers and imported memory through completion of its submitted draw.
+    pub(crate) fn record(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        eyes: &[Eye; 2],
+        surfaces: &[Surface],
+        theme: &AetherUniformBlock,
+        panorama: Option<Panorama>,
+        projections: Option<&ProjectionFrame>,
+        camera: Option<&qsp1::StereoCamera>,
+        extent: vk::Extent2D,
+        begin: impl FnOnce(bool),
+    ) -> Result<VisibilityStats> {
+        let plan = match (&self.producer_plans[slot], self.producer_generation) {
+            (Some((cached, plan)), Some(generation)) if *cached == generation => plan.clone(),
+            _ => {
+                self.producer_plans[slot] = None;
+                let plan = self.prepare_plan(slot, eyes, surfaces, theme, panorama, projections, camera)?;
+                if let Some(generation) = self.producer_generation {
+                    self.producer_plans[slot] = Some((generation, plan.clone()));
+                }
+                plan
+            }
+        };
+        let DrawPlan { mut stats, plans, camera_window, covers } = plan;
+        let device = &self.graphics.gpu.device;
+        let layout = self.graphics.layout;
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        unsafe {
+            device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle], &[0]);
+            device.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
+        }
         let panel_ranges = self.panel_ranges.as_ref().filter(|_| {
             panel_viewports([eyes[0].viewport, eyes[1].viewport], extent)
                 && plans.iter().zip(eyes).all(|(draws, eye)| {
@@ -1166,7 +1203,20 @@ impl DirectRenderer {
                 );
                 device.cmd_push_constants(cmd, layout, stages, 64, bytes(&d.params));
                 device.cmd_set_scissor(cmd, 0, &[clip]);
-                device.cmd_draw_indexed(cmd, d.count, 1, d.first, 0, 0);
+                let mut range = (d.first, d.count);
+                if self.producer_clip.is_some()
+                    && let Some(rows) = self.panel_ranges.as_ref().map(|r| &r[eye_index])
+                {
+                    let (base, total) = rows.full();
+                    if d.first >= base && d.first + d.count <= base + total {
+                        let (first, count) = rows.scissor(eye, clip);
+                        let start = first.max(d.first);
+                        range = (start, (first + count).min(d.first + d.count).saturating_sub(start));
+                    }
+                }
+                if range.1 > 0 {
+                    device.cmd_draw_indexed(cmd, range.1, 1, range.0, 0, 0);
+                }
             };
             let z = |i: usize| ((m - i) as f32 - 0.5) / (m + 1) as f32;
             if panel_ranges.is_none() && m < u16::MAX as usize {

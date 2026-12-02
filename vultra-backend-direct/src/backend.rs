@@ -44,12 +44,14 @@ struct SceneJob {
     camera: Option<crate::qsp1::StereoCamera>,
     band: u32,
     count: u32,
+    edges: Option<Vec<u32>>,
 }
 
 pub struct Backend {
     display: Rc<Display>,
     atw: Option<Atw>,
     job: Option<SceneJob>,
+    projection_budget: crate::projection_budget::ProjectionBudget,
     capture: Option<crate::atw_capture::Capture>,
     focus_id: Option<String>,
     scene_ready: bool,
@@ -171,6 +173,7 @@ impl Backend {
             },
             atw,
             job: None,
+            projection_budget: Default::default(),
             focus_id: None,
             scene_ready: true,
             revision: 0,
@@ -586,6 +589,11 @@ impl Backend {
             .as_ref()
             .map(|_| self.display.scanout())
             .transpose()?;
+        if let Some(status) = &scan
+            && status.gpu_valid != 0
+        {
+            self.projection_budget.completed(status.completed_frame, status.completed_gpu_ns as i64);
+        }
         let mature = self
             .atw
             .as_mut()
@@ -608,6 +616,7 @@ impl Backend {
         let mut fresh = None;
         let mut warped = None;
         let mut band_report = None;
+        let mut projection_band = None;
         let mut warp_stats = crate::atw::WarpStats::default();
         let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
@@ -673,6 +682,14 @@ impl Backend {
                 if produce {
                     let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
                         .clamp(4, 24) as u32;
+                    let count = if projections.is_some() {
+                        self.projection_budget.band_count(physical).max(count)
+                    } else {
+                        count
+                    };
+                    let side = if eyes[0].panel_rotation[2] != 0. { extent.width } else { extent.height };
+                    let count = count.min(side);
+                    let edges = projections.as_ref().map(|_| self.projection_budget.boundaries(count, side));
                     self.atw.as_mut().unwrap().reserve(old.frame);
                     self.job = Some(SceneJob {
                         source,
@@ -684,19 +701,28 @@ impl Backend {
                         camera,
                         band: 0,
                         count,
+                        edges,
                     });
                     self.display.hold_inputs(true);
                 }
                 if let Some(job) = &mut self.job {
-                    let y = extent.height * job.band / job.count;
-                    let end = extent.height * (job.band + 1) / job.count;
-                    let region = vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: y as i32 },
-                        extent: vk::Extent2D {
-                            width: extent.width,
-                            height: end - y,
-                        },
-                    };
+                    // Follow the calibrated native mesh rows. Both eyes then
+                    // submit only triangles that can reach this panel strip.
+                    let along_x = job.eyes[0].panel_rotation[2] != 0.;
+                    let side = if along_x { extent.width } else { extent.height };
+                    let edge = |i: u32| job.edges.as_ref().map_or_else(|| side * i / job.count, |e| e[i as usize]);
+                    let start = edge(job.band);
+                    let end = edge(job.band + 1);
+                    let width = end - start;
+                    let mut region = panel;
+                    if along_x {
+                        region.offset.x = start as i32;
+                        region.extent.width = width;
+                    } else {
+                        region.offset.y = start as i32;
+                        region.extent.height = width;
+                    }
+                    self.renderer.producer_generation = Some(job.source.frame);
                     self.renderer.producer_clip = Some(region);
                     self.renderer.record(
                         f.cmd,
@@ -713,6 +739,7 @@ impl Backend {
                     unsafe {
                         device.cmd_end_render_pass(f.cmd);
                     }
+                    self.renderer.producer_generation = None;
                     self.renderer.producer_clip = None;
                     job.band += 1;
                     let complete = job.band == job.count;
@@ -725,6 +752,9 @@ impl Backend {
                         complete,
                     );
                     band_report = Some((job.source.frame, job.band, job.count));
+                    if job.projections.is_some() {
+                        projection_band = Some(crate::projection_budget::Strip { start, end, extent: side });
+                    }
                     if complete {
                         self.job = None;
                         self.display.hold_inputs(false);
@@ -768,14 +798,17 @@ impl Backend {
             self.job = None;
             self.display.hold_inputs(false);
             begin(false);
+            // Present a clear panel during tracking loss. A later valid pose must
+            // still pass the original age, position, orientation and focus checks.
+            // Retired images remain immutable across a missed tracker packet.
             self.last_head = None;
-            if let Some(atw) = &mut self.atw {
-                atw.invalidate();
-            }
             (crate::VisibilityStats::default(), None)
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
         if let (Some(atw), Some(scan)) = (&mut self.atw, &scan) {
+            if projection_band.is_some() || (warped.is_some() && band_report.is_none()) {
+                self.projection_budget.submitted(f.id, projection_band);
+            }
             if let Some(src) = fresh {
                 atw.copy(f.cmd, scan.image, src, f.id, panel, true);
             }
