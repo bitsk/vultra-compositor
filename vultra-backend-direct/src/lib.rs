@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Records the desktop directly into its owner's active sRGB scanout render pass.
+mod atw;
+mod atw_optics;
 mod backend;
 mod companion;
 mod native;
@@ -64,7 +66,8 @@ struct Graphics {
     projection_sampler: vk::Sampler,
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [[vk::Pipeline; 21]; 2],
+    atw: bool,
+    pipelines: [[vk::Pipeline; 22]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -87,15 +90,17 @@ impl Graphics {
         openxr: bool,
         camera: bool,
         coverage: bool,
+        atw: bool,
     ) -> Result<Self> {
         let mut g = Self {
+            atw,
             companions: companion::Meshes::new(Rc::clone(&gpu))?,
             gpu,
             depth_sampler: vk::Sampler::null(),
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 21]; 2],
+            pipelines: [[vk::Pipeline::null(); 22]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -118,8 +123,17 @@ impl Graphics {
                 .binding(9)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX),
         ];
+        if atw {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(10)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            );
+        }
         if openxr {
             for binding in [7, 8] {
                 bindings.push(
@@ -225,7 +239,7 @@ impl Graphics {
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC1_COLOR)
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(if coverage {
+            .dst_alpha_blend_factor(if coverage || atw {
                 vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
             } else {
                 vk::BlendFactor::ZERO
@@ -305,12 +319,15 @@ impl Graphics {
                 ),
             ]);
         }
+        if atw {
+            variants.push((21, shader!("atw-mesh.spv"), shader!("atw-colour.spv")));
+        }
         for (slot, vert, fragment) in variants {
             let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if slot != 16 {
+            if slot != 16 && slot != 21 {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [
@@ -408,12 +425,13 @@ impl Slot {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (capacity
-                    * if graphics.depth_sampler == vk::Sampler::null() {
-                        2
-                    } else {
-                        4
-                    }) as u32,
+                descriptor_count: (capacity * usize::from(graphics.atw)
+                    + capacity
+                        * if graphics.depth_sampler == vk::Sampler::null() {
+                            2
+                        } else {
+                            4
+                        }) as u32,
             },
         ];
         unsafe {
@@ -448,6 +466,7 @@ pub struct DirectRenderer {
     scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
     slots: Vec<Slot>,
+    atw_focus: Option<(hyperspace_scene::spatial::Frame, vk::ImageView)>,
 }
 
 impl DirectRenderer {
@@ -469,6 +488,7 @@ impl DirectRenderer {
         optics: [(u32, u32, [f32; 4]); 2],
         openxr: bool,
         camera: bool,
+        atw: bool,
     ) -> Result<Self> {
         Self::with_mesh(
             gpu,
@@ -479,6 +499,7 @@ impl DirectRenderer {
             openxr,
             camera,
             false,
+            atw,
         )
     }
 
@@ -500,6 +521,7 @@ impl DirectRenderer {
             false,
             false,
             true,
+            false,
         )
     }
 
@@ -513,6 +535,7 @@ impl DirectRenderer {
         openxr: bool,
         camera: bool,
         coverage: bool,
+        atw: bool,
     ) -> Result<Self> {
         let (grids, mut packed) = OpticalGrid::calibrate(vertices, indices, optics)?;
         let panel_ranges = if render_passes[0] != vk::RenderPass::null()
@@ -539,13 +562,21 @@ impl DirectRenderer {
             b.write(data)?;
             Ok(b)
         };
-        let vertices = make_buffer(vk::BufferUsageFlags::VERTEX_BUFFER, unsafe {
-            bytes(vertices)
-        })?;
+        let vertices = make_buffer(
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
+            unsafe { bytes(vertices) },
+        )?;
         let indices = make_buffer(vk::BufferUsageFlags::INDEX_BUFFER, unsafe {
             bytes(&packed)
         })?;
-        let graphics = Graphics::new(Rc::clone(&gpu), render_passes, openxr, camera, coverage)?;
+        let graphics = Graphics::new(
+            Rc::clone(&gpu),
+            render_passes,
+            openxr,
+            camera,
+            coverage,
+            atw,
+        )?;
         let mut slots = Vec::with_capacity(SLOTS);
         for _ in 0..SLOTS {
             slots.push(Slot::new(&graphics, 2)?);
@@ -555,8 +586,10 @@ impl DirectRenderer {
             vertices,
             indices,
             grids,
-            scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref() != Some(std::ffi::OsStr::new("1")),
+            scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
+                != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
+            atw_focus: None,
             slots,
         })
     }
@@ -616,8 +649,18 @@ impl DirectRenderer {
     ) -> Result<VisibilityStats> {
         let (visible, mut stats) = Scene::visible(eyes, surfaces);
         let regions = [
-            self.grids[0].regions(&eyes[0], &visible, projections.is_some(), self.scene_optimizations.then_some(&mut stats.occluded[0]))?,
-            self.grids[1].regions(&eyes[1], &visible, projections.is_some(), self.scene_optimizations.then_some(&mut stats.occluded[1]))?,
+            self.grids[0].regions(
+                &eyes[0],
+                &visible,
+                projections.is_some(),
+                self.scene_optimizations.then_some(&mut stats.occluded[0]),
+            )?,
+            self.grids[1].regions(
+                &eyes[1],
+                &visible,
+                projections.is_some(),
+                self.scene_optimizations.then_some(&mut stats.occluded[1]),
+            )?,
         ];
         let capacity = 2 + regions
             .iter()
@@ -697,7 +740,8 @@ impl DirectRenderer {
                     && s.frame.curve == 0. && !s.glass_edge && matches!(s.effect, SurfaceEffect::None)
                     && (camera.is_some() || grid.surface_mesh(eye,s.frame).is_some_and(|(r,_,_)| r == area)))
                 && (camera.is_some() || panorama.is_some() || theme.sky != [[0.; 4]; 3]);
-            let projection_sky = projections.is_some_and(|p| p.count == 1)
+            let projection_sky = !self.graphics.atw
+                && projections.is_some_and(|p| p.count == 1)
                 && regions.len() == 1
                 && matches!(regions[0].surfaces.as_slice(), [s] if s.texture.is_some() && s.frame.curve==0. && !s.glass_edge && matches!(s.effect, SurfaceEffect::None))
                 && panorama.is_none()
@@ -729,7 +773,7 @@ impl DirectRenderer {
                     core: None,
                     set,
                     offset,
-                    params: [0; 4],
+                    params: [0, 0, 0, if self.graphics.atw { 0 } else { -1 }],
                     scissor: area,
                     first,
                     count,
@@ -748,7 +792,8 @@ impl DirectRenderer {
                 }
                 let ordered = n < 2 || region.ordered;
                 let ranked = !ordered || p > 1;
-                let fused = p == 1
+                let fused = !self.graphics.atw
+                    && p == 1
                     && matches!(region.surfaces.as_slice(),
                     [s] if s.frame.curve == 0. && s.texture.is_some() && !s.glass_edge && matches!(s.effect, SurfaceEffect::None));
                 let (mut scene, _) = Scene::pack(
@@ -890,13 +935,28 @@ impl DirectRenderer {
                         (region.scissor, region.first, region.count)
                     };
                     let source = if i < n { i } else { i - n };
-                    let params = [source as i32, rank, 0, 0];
+                    let mark = if self.graphics.atw {
+                        i32::from(
+                            i < n
+                                && self.atw_focus.is_some_and(|(frame, view)| {
+                                    region.surfaces[i].frame == frame
+                                        && region.surfaces[i]
+                                            .texture
+                                            .is_some_and(|t| t.view == view)
+                                }),
+                        )
+                    } else {
+                        -1
+                    };
+                    let params = [source as i32, rank, 0, mark];
                     draws.push(OpticalDraw {
                         pipeline: pipelines[i],
                         core: if cores
                             && pipelines[i] == 10
-                            && (region.surfaces[i].coverage.encoding == hyperspace_scene::coverage::SampleEncoding::Opaque
-                            || self.scene_optimizations && region.surfaces[i].coverage.has_solid())
+                            && (region.surfaces[i].coverage.encoding
+                                == hyperspace_scene::coverage::SampleEncoding::Opaque
+                                || self.scene_optimizations
+                                    && region.surfaces[i].coverage.has_solid())
                             && region.surfaces[i].tint[3] == 1.
                         {
                             grid.opaque_core(eye, &region.surfaces[i], self.scene_optimizations)

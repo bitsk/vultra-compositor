@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The desktop thread owns IPC, input and rasterization. The display owner
+//! never waits for it after the first scene. Each request carries exactly one
+//! set of DMA-BUF import acknowledgements and has at most one reply in flight.
+use super::*;
+use hyperspace_scene::{Geometry, Panel, PanelPixels, backend::CompanionScene, spatial::Frame};
+use std::{
+    rc::Rc,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+};
+use vultra_backend_direct::{AetherUniformBlock, ControllerRay};
+use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
+
+struct Feedback {
+    head: Option<([f32; 3], [f32; 4])>,
+    rays: [Option<ControllerRay>; 2],
+    avatar: Option<xr_agent_avatar::Presentation>,
+    imports: Vec<(String, Result<(), String>)>,
+}
+struct Pixels {
+    id: String,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    damage: Option<Vec<[u32; 4]>>,
+}
+struct Snapshot {
+    geometry: Vec<Geometry>,
+    pixels: Option<Vec<Pixels>>,
+    focus: Option<String>,
+    sky: Sky,
+    generated: Option<AetherUniformBlock>,
+    restore: u64,
+    companion: Option<CompanionScene<'static>>,
+    target: Option<(Frame, String)>,
+    imports: Vec<(String, DmabufImage)>,
+    updates: Vec<(String, Option<DmabufFrame>)>,
+}
+impl Snapshot {
+    fn companion(&self) -> Option<CompanionScene<'_>> {
+        let mut c = self.companion?;
+        c.target = self.target.as_ref().map(|(f, id)| (*f, id.as_str()));
+        Some(c)
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn produce(
+    o: &Options,
+    feedback: Option<DmabufFeedback>,
+    supported: &[AetherPreset],
+    window: Option<u32>,
+    initial: Sky,
+    fov: [f32; 2],
+    requests: Receiver<Feedback>,
+    replies: SyncSender<Snapshot>,
+) -> Result<()> {
+    let mut d = desktop(o, feedback, supported)?;
+    let mut host = window.map(HostInput::attach).transpose()?;
+    if let Some(host) = &host {
+        d.host_focus(host.captured())?;
+    } else {
+        d.set_xr_focus(true);
+    }
+    let half = fov[0] * 0.5;
+    d.observe_view_bounds([-half, half])?;
+    d.set_ui_anchor(Some([0.; 3]));
+    let mut physical = physical_select::Seat::default();
+    let mut last = Instant::now();
+    let mut geometry = Vec::new();
+    for fb in requests {
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32();
+        last = now;
+        for (id, result) in fb.imports {
+            d.dmabuf_import_result(&id, result)?;
+        }
+        d.observe_cognitive_avatar(fb.avatar);
+        d.tick()?;
+        let mut moved = d.animate(dt);
+        if let Some((pos, q)) = fb.head {
+            d.observe_horizon_head(pos, q);
+            d.observe_view_bounds([-half, half])?;
+            moved |= d.update_head(pos, q, dt);
+        } else {
+            d.invalidate_horizon_head();
+        }
+        if let Some(host) = &mut host {
+            host.poll(&mut d, fb.head, fov)?;
+        } else {
+            let now = vultra_compositor::timeline::now() as u64;
+            physical.poll_samples(&mut d, fb.rays.map(|r| r.filter(|s| s.expires_ns > now)))?;
+        }
+        let changed = d
+            .panels(xr_shell_raster::rasterize, false)?
+            .map(|(_, layout)| layout);
+        if moved || changed == Some(true) {
+            geometry = d.panel_poses();
+        }
+        let mut snapshot = geometry.clone();
+        if let Some(reticle) = host
+            .as_ref()
+            .zip(fb.head)
+            .and_then(|(h, pose)| h.reticle(&d, pose))
+        {
+            snapshot.push(reticle);
+        }
+        let (sky, generated) = match d.aether_theme() {
+            Some(AetherTheme::Generated { block, .. }) => (Sky::Clear, Some(*block)),
+            Some(AetherTheme::Official { id }) => (
+                match id {
+                    AetherPreset::Qingkong => Sky::Qingkong,
+                    AetherPreset::Liuxia => Sky::Liuxia,
+                    AetherPreset::Xingye => Sky::Xingye,
+                    AetherPreset::Lingtou => Sky::Lingtou,
+                    AetherPreset::Jingtou => unreachable!("additive optics not advertised"),
+                },
+                None,
+            ),
+            None => (initial, None),
+        };
+        // A producer-managed SHM tile uses Rc<RefCell<_>> and can change at
+        // the next commit. Snapshot it before handing the pixels to Vulkan.
+        let pixels = changed.map(|_| {
+            d.prepared_panels()
+                .iter()
+                .map(|p| Pixels {
+                    id: p.id.clone(),
+                    width: p.width,
+                    height: p.height,
+                    bytes: p.bgra.read().to_vec(),
+                    damage: p.damage.clone(),
+                })
+                .collect()
+        });
+        let companion = d.companion_scene();
+        let target = companion.and_then(|c| c.target.map(|(frame, id)| (frame, id.to_owned())));
+        let companion = companion.map(|c| CompanionScene {
+            model: c.model,
+            dock: c.dock,
+            focus: c.focus,
+            target: None,
+            progress: c.progress,
+            fullscreen: c.fullscreen,
+        });
+        let scene = Snapshot {
+            geometry: snapshot,
+            pixels,
+            focus: d.focus_quad_window().map(str::to_owned),
+            sky,
+            generated,
+            restore: d.aether_restore_serial(),
+            companion,
+            target,
+            imports: d.take_dmabuf_imports(),
+            updates: d.take_dmabuf_updates(),
+        };
+        if replies.send(scene).is_err() {
+            break;
+        }
+    }
+    if host.is_some() {
+        d.host_focus(false)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    o: Options,
+    display: Rc<Display>,
+    mut backend: Backend,
+    feedback: Option<DmabufFeedback>,
+    supported: Vec<AetherPreset>,
+    initial: Sky,
+    fov: [f32; 2],
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let window = o.xcb.then(|| display.xcb_window()).transpose()?;
+    let (requests, reader) = mpsc::sync_channel(1);
+    let (writer, replies) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = std::thread::Builder::new()
+            .name("XR scene producer".into())
+            .spawn_scoped(scope, || {
+                produce(
+                    &o, feedback, &supported, window, initial, fov, reader, writer,
+                )
+            })?;
+        // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
+        set_scheduler(o.fifo)?;
+        let tick = |backend: &Backend, imports| Feedback {
+            head: backend.last_head,
+            avatar: backend.last_companion(),
+            imports,
+            rays: std::array::from_fn(|i| {
+                if !o.xcb && backend.last_head.is_some() {
+                    display.controller_ray(i as u32)
+                } else {
+                    None
+                }
+            }),
+        };
+        let result = (|| -> Result<()> {
+            requests.send(tick(&backend, Vec::new()))?;
+            let mut scene = replies.recv()?;
+            let mut ready = true;
+            let mut restored = scene.restore;
+            while !stop.load(Ordering::Relaxed) && o.frames.is_none_or(|n| backend.frames < n) {
+                backend.streams.poll_dmabuf()?;
+                let mut acks = Vec::new();
+                for (id, img) in scene.imports.drain(..) {
+                    acks.push((
+                        id,
+                        backend
+                            .streams
+                            .test_dmabuf(&img)
+                            .map_err(|e| format!("{e:#}")),
+                    ));
+                }
+                for (id, frame) in scene.updates.drain(..) {
+                    backend.streams.update_dmabuf(id, frame)?;
+                }
+                if ready {
+                    requests.send(tick(&backend, acks))?;
+                }
+                let panels = scene.pixels.take().map(|ps| {
+                    ps.into_iter()
+                        .map(|p| Panel {
+                            id: p.id,
+                            width: p.width,
+                            height: p.height,
+                            bgra: Arc::new(PanelPixels::Owned(p.bytes)),
+                            damage: p.damage,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let input = Scene {
+                    surfaces: &scene.geometry,
+                    updated_panels: panels.as_deref(),
+                    theme: scene.sky,
+                    panorama_visible: backend.has_panorama(scene.sky),
+                    companion: scene.companion(),
+                };
+                if restored != scene.restore {
+                    backend.restore_aether(&input, scene.generated);
+                    restored = scene.restore;
+                }
+                backend.prepare_scan(scene.focus.as_deref(), ready);
+                if let Some(block) = scene.generated {
+                    backend.present_with_aether(&input, block)?;
+                } else {
+                    backend.present(&input)?;
+                }
+                ready = match replies.try_recv() {
+                    Ok(new) => {
+                        scene = new;
+                        true
+                    }
+                    Err(TryRecvError::Empty) => false,
+                    Err(TryRecvError::Disconnected) => break,
+                };
+            }
+            Ok(())
+        })();
+        drop(requests);
+        drop(replies);
+        let drained = backend.finish();
+        let worker = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("scene producer panicked"))?;
+        worker.and(result).and(drained)
+    })
+}

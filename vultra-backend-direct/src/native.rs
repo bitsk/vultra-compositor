@@ -23,7 +23,7 @@ pub struct DisplayGpu {
     family: u32,
     image_count: u32,
     slot_count: u32,
-    format: vk::Format,
+    pub(crate) format: vk::Format,
     pub extent: vk::Extent2D,
     pub render_pass: vk::RenderPass,
     vertices: *const [f32; 8],
@@ -34,6 +34,19 @@ pub struct DisplayGpu {
     anisotropy: f32,
     external_images: u32,
     pub position_tracking_supported: u32,
+}
+#[repr(C)]
+pub struct Scanout {
+    pub image: vk::Image,
+    pub completed_frame: i64,
+    pub completed_ns: i64,
+    pub completed_gpu_ns: u64,
+    pub counter: u64,
+    pub gpu_valid: u32,
+    pub counter_valid: u32,
+    pub sensor_sample_ns: i64,
+    pub tracker_packets: u64,
+    pub physical_period_ns: i64,
 }
 #[repr(C)]
 pub struct Frame {
@@ -103,6 +116,9 @@ type Close = unsafe extern "C" fn(Handle);
 
 pub struct Display {
     handle: Handle,
+    pub atw: bool,
+    hold_inputs: Option<unsafe extern "C" fn(Handle, u32)>,
+    scanout: Option<unsafe extern "C" fn(Handle, *mut Scanout) -> i32>,
     pub info: DisplayGpu,
     overwrite: unsafe extern "C" fn(Handle, u32, *mut vk::RenderPass, *mut vk::Framebuffer) -> i32,
     begin: Begin,
@@ -123,6 +139,14 @@ fn check(code: i32, operation: &str) -> Result<()> {
 
 impl Display {
     pub fn open(xcb: bool, validate: bool, stats: Arc<ValidationStats>) -> Result<Rc<Self>> {
+        Self::open_with_atw(xcb, validate, stats, false)
+    }
+    pub fn open_with_atw(
+        xcb: bool,
+        validate: bool,
+        stats: Arc<ValidationStats>,
+        atw: bool,
+    ) -> Result<Rc<Self>> {
         unsafe {
             let lib = Library::new("libvultra-direct.so")
                 .context("load in-process direct display provider")?;
@@ -150,7 +174,7 @@ impl Display {
             let mut info = MaybeUninit::uninit();
             check(
                 open(
-                    u32::from(xcb),
+                    u32::from(xcb) + 2 * u32::from(atw),
                     if validate { &debug } else { ptr::null() },
                     &mut handle,
                     info.as_mut_ptr(),
@@ -159,6 +183,17 @@ impl Display {
             )?;
             let this = Rc::new(Self {
                 handle,
+                atw,
+                hold_inputs: if atw {
+                    Some(*lib.get(b"vultra_direct_hold_inputs\0")?)
+                } else {
+                    None
+                },
+                scanout: if atw {
+                    Some(*lib.get(b"vultra_direct_scanout\0")?)
+                } else {
+                    None
+                },
                 info: info.assume_init(),
                 overwrite,
                 begin,
@@ -211,7 +246,9 @@ impl Display {
     pub fn xcb_window(&self) -> Result<u32> {
         type Window = unsafe extern "C" fn(Handle, *mut u32) -> i32;
         unsafe {
-            let window: Window = *self._lib.get(b"vultra_direct_xcb_window\0")
+            let window: Window = *self
+                ._lib
+                .get(b"vultra_direct_xcb_window\0")
                 .context("load host window interface")?;
             let mut id = 0;
             check(window(self.handle, &mut id), "query XCB window")?;
@@ -313,6 +350,21 @@ impl Display {
         Ok((pass, fb))
     }
 
+    pub(crate) fn hold_inputs(&self, hold: bool) {
+        if let Some(set) = self.hold_inputs {
+            unsafe { set(self.handle, u32::from(hold)) }
+        }
+    }
+    pub(crate) fn scanout(&self) -> Result<Scanout> {
+        let mut out = MaybeUninit::uninit();
+        unsafe {
+            check(
+                (self.scanout.context("ATW target not enabled")?)(self.handle, out.as_mut_ptr()),
+                "ATW scanout",
+            )?;
+            Ok(out.assume_init())
+        }
+    }
     pub fn begin(&self) -> Result<Frame> {
         let mut frame = MaybeUninit::uninit();
         unsafe {

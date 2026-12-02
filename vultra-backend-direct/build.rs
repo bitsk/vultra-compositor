@@ -101,6 +101,8 @@ fn main() {
                 "-DTEXTURE_INPUT",
             ][..],
         ),
+        ("atw.vert", "atw-mesh.spv", &[][..]),
+        ("atw.frag", "atw-colour.spv", &[][..]),
         ("opaque_core.frag", "opaque-core.spv", &[][..]),
         (
             "mesh.vert",

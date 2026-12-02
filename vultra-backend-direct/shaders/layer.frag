@@ -244,14 +244,14 @@ void main() {
     vec3 gx=dFdx(green_ray), gy=dFdy(green_ray);
     vec3 bx=dFdx(blue_ray), by=dFdy(blue_ray);
     if (!inside_optical(red_blue_uv.xy) && !inside_optical(green_uv) && !inside_optical(red_blue_uv.zw)) {
-        colour=vec4(0.,0.,0.,1.);
+        colour=vec4(0.,0.,0.,eye.draw.w < 0 ? 1. : 0.);
         return;
     }
 #ifdef HAS_CAMERA
     if (!inside_bounds(0,red_blue_uv.xy) && !inside_bounds(0,green_uv) && !inside_bounds(0,red_blue_uv.zw)) {
         colour=vec4(inside_optical(red_blue_uv.xy)?camera_colour(0,backdrop_r):0.,
                     inside_optical(green_uv)?camera_colour(1,backdrop_g):0.,
-                    inside_optical(red_blue_uv.zw)?camera_colour(2,backdrop_b):0.,1.);
+                    inside_optical(red_blue_uv.zw)?camera_colour(2,backdrop_b):0.,eye.draw.w < 0 ? 1. : 0.);
         return;
     }
 #endif
@@ -288,6 +288,7 @@ void main() {
     const vec3 backdrop_r=vec3(0.), backdrop_g=vec3(0.), backdrop_b=vec3(0.);
 #endif
     float alpha = OUTPUT_COVERAGE ? (g.y + (1. - g.y) * scene.sky[0].a) : 1.;
+    if (eye.draw.w >= 0) alpha=float(eye.draw.w)*min(r.y,min(g.y,b.y));
     colour=vec4(over_background(0,red_blue_uv.xy,r,backdrop_r),
                 over_background(1,green_uv,g,backdrop_g),
                 over_background(2,red_blue_uv.zw,b,backdrop_b), alpha);
@@ -295,5 +296,10 @@ void main() {
     if (r.y == 0. && g.y == 0. && b.y == 0.) discard;
     opacity=vec4(r.y,g.y,b.y, OUTPUT_COVERAGE ? g.y : 1.);
     colour=vec4(r.x,g.x,b.x, OUTPUT_COVERAGE ? g.y : 1.);
+    if (eye.draw.w >= 0) {
+        // Only completely visible focus texels may bypass the history filter.
+        opacity.a=max(r.y,max(g.y,b.y));
+        colour.a=float(eye.draw.w)*min(r.y,min(g.y,b.y));
+    }
 #endif
 }

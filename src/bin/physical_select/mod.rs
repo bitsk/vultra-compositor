@@ -49,6 +49,14 @@ impl Seat {
                 .then(|| display.controller_ray(i as u32))
                 .flatten()
         });
+        self.poll_samples(desktop, samples)
+    }
+
+    pub fn poll_samples(
+        &mut self,
+        desktop: &mut Desktop,
+        samples: [Option<ControllerRay>; 2],
+    ) -> Result<()> {
         let available = samples.iter().any(Option::is_some);
         if available != self.attached {
             if available {

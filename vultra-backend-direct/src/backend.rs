@@ -1,4 +1,5 @@
 use super::native::{Display, Pose};
+use crate::atw::{Atw, Source};
 use crate::{
     AetherPreset, AetherUniformBlock, DirectRenderer, Eye, Panorama, Surface, SurfaceEffect,
     Texture,
@@ -8,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 use hyperspace_scene::spatial::Frame;
 use hyperspace_scene::{Geometry, SurfaceSource, backend::*};
+use std::hash::{Hash, Hasher};
 use std::{
     collections::BTreeMap,
     rc::Rc,
@@ -32,6 +34,10 @@ impl Drop for Sampler {
 
 pub struct Backend {
     display: Rc<Display>,
+    atw: Option<Atw>,
+    focus_id: Option<String>,
+    scene_ready: bool,
+    last_full_ns: i64,
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
     renderer: DirectRenderer,
@@ -95,6 +101,7 @@ impl Backend {
                 .map(|e| (e.first_index, e.index_count, e.rotation)),
             display.openxr_enabled(),
             camera_path.is_some(),
+            display.atw,
         )?;
         let policy = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -139,7 +146,12 @@ impl Backend {
         let camera = camera_path
             .map(|path| crate::qsp1::Camera::open(&display, Rc::clone(&gpu), path))
             .transpose()?;
+        let atw = display.atw.then(|| Atw::new(&gpu, &display)).transpose()?;
         Ok(Self {
+            atw,
+            focus_id: None,
+            scene_ready: true,
+            last_full_ns: 0,
             camera,
             panoramas: [panorama, None, None],
             packaged_materials: [None; 3],
@@ -164,7 +176,12 @@ impl Backend {
             frames: 0,
         })
     }
+    pub fn prepare_scan(&mut self, focus: Option<&str>, scene_ready: bool) {
+        self.focus_id = focus.map(str::to_owned);
+        self.scene_ready = scene_ready;
+    }
     pub fn finish(&mut self) -> Result<()> {
+        self.display.hold_inputs(false);
         self.display.drain()?;
         self.streams.release_dmabufs()?;
         self.streams.drain()
@@ -386,6 +403,9 @@ impl Backend {
         let f = self.display.begin()?;
         let slot = f.slot as usize;
         self.renderer.retire(slot)?;
+        if let Some(atw) = &mut self.atw {
+            atw.upload_optics(f.cmd);
+        }
         self.sampled[slot].clear();
         self.tiles.retire(slot);
         for pano in self.panoramas.iter_mut().flatten() {
@@ -454,7 +474,7 @@ impl Backend {
         let clear = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
-                    float32: [0., 0., 0., 1.],
+                    float32: [0., 0., 0., if self.atw.is_some() { 0. } else { 1. }],
                 },
             },
             vk::ClearValue {
@@ -513,6 +533,32 @@ impl Backend {
                 f.id, projections.count
             );
         }
+        let scan = self
+            .atw
+            .as_ref()
+            .map(|_| self.display.scanout())
+            .transpose()?;
+        let mature = self
+            .atw
+            .as_mut()
+            .zip(scan.as_ref())
+            .and_then(|(atw, scan)| atw.mature(scan));
+        let focus = scene
+            .surfaces
+            .iter()
+            .filter(|g| g.source != SurfaceSource::ShadowMask)
+            .zip(&surfaces)
+            .find(|(g, _)| {
+                g.id.strip_prefix("window:") == self.focus_id.as_deref() && self.focus_id.is_some()
+            })
+            .map(|(_, s)| *s)
+            .filter(|s| s.texture.is_some() && s.frame.curve == 0.);
+        let mut identity = std::collections::hash_map::DefaultHasher::new();
+        self.focus_id.hash(&mut identity);
+        let focus_key = identity.finish();
+        self.renderer.atw_focus = focus.and_then(|s| Some((s.frame, s.texture?.view)));
+        let mut fresh = None;
+        let mut warped = None;
         let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
             let companion = self
@@ -521,21 +567,60 @@ impl Backend {
             let centre =
                 std::array::from_fn(|i| (poses[0].position[i] + poses[1].position[i]) * 0.5);
             self.last_head = Some((centre, poses[0].rotation));
-            let stats = self
-                .renderer
-                .record(
+            let reuse = mature.filter(|(old, _)| {
+                let age = f.predicted_ns - self.last_full_ns;
+                old.focus_key == focus_key
+                    && old.focus == focus.map(|s| s.frame)
+                    && (!self.scene_ready
+                        || (self.atw.as_ref().unwrap().last_scene_gpu_ns as i64
+                            > f.period_ns * 3 / 4
+                            && age < f.period_ns * 5))
+            });
+            let stats = if let Some((old, view)) = reuse {
+                begin(true);
+                let atw = self.atw.as_ref().unwrap();
+                self.renderer.warp(
                     f.cmd,
                     slot,
                     &eyes,
-                    &surfaces,
-                    &theme,
-                    panorama,
-                    projections.as_ref(),
-                    camera.as_ref(),
+                    old,
+                    atw.texture(view),
+                    atw.optics(),
+                    focus.as_ref(),
+                    self.atw.as_ref().unwrap().grid,
                     extent,
-                    begin,
-                )
-                .context("record direct optical mesh")?;
+                )?;
+                warped = Some(old);
+                crate::VisibilityStats {
+                    overwrites_panel: true,
+                    optical_draws: 2,
+                    ..Default::default()
+                }
+            } else {
+                self.last_full_ns = f.predicted_ns;
+                fresh = Some(Source {
+                    frame: f.id,
+                    predicted: f.predicted_ns,
+                    read: latch_ns,
+                    poses,
+                    focus: focus.map(|s| s.frame),
+                    focus_key,
+                });
+                self.renderer
+                    .record(
+                        f.cmd,
+                        slot,
+                        &eyes,
+                        &surfaces,
+                        &theme,
+                        panorama,
+                        projections.as_ref(),
+                        camera.as_ref(),
+                        extent,
+                        begin,
+                    )
+                    .context("record direct optical mesh")?
+            };
             (stats, companion)
         } else {
             begin(false);
@@ -543,8 +628,42 @@ impl Backend {
             (crate::VisibilityStats::default(), None)
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
+        if let (Some(atw), Some(scan)) = (&mut self.atw, &scan) {
+            if let Some(src) = fresh {
+                atw.copy(f.cmd, scan.image, src);
+            }
+            let src = warped.or(fresh);
+            eprintln!(
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} focus_original={}",
+                f.id,
+                if warped.is_some() {
+                    "warp"
+                } else if fresh.is_some() {
+                    "scene"
+                } else {
+                    "untracked"
+                },
+                src.map_or(-1, |s| s.frame),
+                src.map_or(0, |s| s.predicted),
+                f.predicted_ns,
+                src.map_or(0, |s| s.read),
+                latch_ns,
+                u8::from(poses.is_some()),
+                scan.completed_frame,
+                scan.completed_ns,
+                scan.gpu_valid,
+                scan.completed_gpu_ns,
+                scan.counter_valid,
+                scan.counter,
+                scan.sensor_sample_ns,
+                scan.tracker_packets,
+                u8::from(self.renderer.atw_focus.is_some())
+            );
+        }
         self.display.present()?;
-        self.last_companion = companion;
+        if warped.is_none() {
+            self.last_companion = companion;
+        }
         self.frames += 1;
         eprintln!(
             "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={}",

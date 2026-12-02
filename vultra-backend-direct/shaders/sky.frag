@@ -20,8 +20,10 @@ bool inside_lens(vec2 optical) {
     return all(greaterThanEqual(optical,vec2(0))) && all(lessThanEqual(optical,vec2(1)));
 }
 
+layout(push_constant) uniform Eye { vec4 rotation, origin, fov, panel_rotation; ivec4 draw; } eye;
 void main() {
     float alpha = OUTPUT_COVERAGE && inside_lens(green_uv) ? scene.sky[0].a : float(!OUTPUT_COVERAGE);
+    if (eye.draw.w >= 0) alpha=0.;
 #ifdef HAS_CAMERA
     out_color=vec4(
         inside_lens(red_blue_uv.xy) ? camera_colour(0,red_ray) : 0.,

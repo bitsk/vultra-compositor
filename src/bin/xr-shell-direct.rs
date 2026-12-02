@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod direct_scan;
 mod host_input;
 #[path = "physical_select/mod.rs"]
 mod physical_select;
@@ -36,6 +37,7 @@ fn update_clients(streams: &mut DmabufStream, d: &mut Desktop) -> Result<()> {
 struct Options {
     desktop: PathBuf,
     xcb: bool,
+    atw: bool,
     validation: bool,
     openxr: bool,
     frames: Option<u64>,
@@ -51,6 +53,7 @@ impl Options {
         let mut args = std::env::args().skip(1);
         let mut desktop = None;
         let mut xcb = false;
+        let mut atw = false;
         let mut validation = false;
         let mut openxr = false;
         let mut frames = None;
@@ -74,6 +77,7 @@ impl Options {
                         other => bail!("unknown display target {other}"),
                     }
                 }
+                "--atw" => atw = true,
                 "--validation" => validation = true,
                 "--openxr-clients" => openxr = true,
                 "--frames" => {
@@ -97,6 +101,7 @@ impl Options {
         Ok(Self {
             desktop: desktop.context("--desktop-socket is required")?,
             xcb,
+            atw,
             validation,
             openxr,
             frames,
@@ -110,100 +115,31 @@ impl Options {
     }
 }
 
-fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stop);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
-    let display = Display::open(o.xcb, o.validation, stats)?;
-    if o.openxr {
-        display.start_openxr_clients()?;
-    }
-    let mut host = if o.xcb {
-        Some(HostInput::attach(display.xcb_window()?)?)
-    } else {
-        None
-    };
-    let initial_sky = if o.clear_background {
-        Sky::Clear
-    } else {
-        Sky::Qingkong
-    };
-    let mut backend = Backend::new(
-        display.clone(),
-        o.panorama.as_deref(),
-        o.camera.as_deref(),
-        initial_sky,
-        host.is_some(),
-    )?;
-    if let Some(root) = o.aether_environments {
-        for (sky, directory) in [
-            (Sky::Qingkong, "qingkong"),
-            (Sky::Liuxia, "liuxia"),
-            (Sky::Xingye, "xingye"),
-        ] {
-            backend.load_panorama(sky, &root.join(directory).join("environment.json"))?;
-        }
-        if o.camera.is_some() {
-            backend.load_passthrough_material(&root.join("lingtou/theme.json"))?;
-        }
-    }
-    let feedback = backend.streams.discover_dmabuf()?;
-    ensure!(
-        o.xcb || feedback.is_some(),
-        "direct KMS device has no verified DMA-BUF timeline formats"
-    );
-    // Binding the component socket advertises that clients can handshake immediately.
+fn desktop(
+    o: &Options,
+    feedback: Option<xr_component_ipc::DmabufFeedback>,
+    supported: &[AetherPreset],
+) -> Result<Desktop> {
     let mut d = Desktop::new(&o.desktop, false)?;
     if !o.clear_background {
-        let mut supported = vec![AetherPreset::Qingkong];
-        for (sky, theme) in [
-            (Sky::Liuxia, AetherPreset::Liuxia),
-            (Sky::Xingye, AetherPreset::Xingye),
-        ] {
-            if backend.has_panorama(sky) {
-                supported.push(theme);
-            }
-        }
-        if o.camera.is_some() {
-            supported.push(AetherPreset::Lingtou);
-        }
         d.configure_aether(
             AetherTheme::Official {
                 id: AetherPreset::Qingkong,
             },
-            &supported,
+            supported,
             true,
         )?;
     }
     d.single_window_trial = o.single_window;
     d.use_direct_shell_panels();
     d.set_dmabuf_feedback(feedback);
-    let capability = backend.capabilities();
-    eprintln!(
-        "DIRECT_CAPS tracking={:?} eye_fov={:.2}x{:.2}",
-        capability.tracking_dof,
-        capability.horizontal.as_degrees(),
-        capability.vertical.as_degrees()
-    );
-    let host_fov = [
-        capability.horizontal.as_degrees() as f32,
-        capability.vertical.as_degrees() as f32,
-    ];
-    let half_fov = host_fov[0] * 0.5;
-    d.observe_view_bounds([-half_fov, half_fov])?;
-    if let Some(input) = &host {
-        d.host_focus(input.captured())?;
-    } else {
-        d.set_xr_focus(true);
-    }
-    d.set_ui_anchor(Some([0.; 3]));
-    let mut physical = physical_select::Seat::default();
-    let mut last = Instant::now();
-    let mut geometry = Vec::new();
-    let mut restore_serial = d.aether_restore_serial();
+    Ok(d)
+}
+
+fn set_scheduler(fifo: Option<i32>) -> Result<()> {
     // Drivers and signal handling start on normal scheduling. Reset-on-fork also
     // keeps any workers created during rendering out of the real-time class.
-    if let Some(priority) = o.fifo {
+    if let Some(priority) = fifo {
         let param = libc::sched_param {
             sched_priority: priority,
         };
@@ -223,6 +159,100 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw)?;
+    if o.openxr {
+        display.start_openxr_clients()?;
+    }
+    let mut host = if o.xcb && !o.atw {
+        Some(HostInput::attach(display.xcb_window()?)?)
+    } else {
+        None
+    };
+    let initial_sky = if o.clear_background {
+        Sky::Clear
+    } else {
+        Sky::Qingkong
+    };
+    let mut backend = Backend::new(
+        display.clone(),
+        o.panorama.as_deref(),
+        o.camera.as_deref(),
+        initial_sky,
+        o.xcb,
+    )?;
+    if let Some(root) = &o.aether_environments {
+        for (sky, directory) in [
+            (Sky::Qingkong, "qingkong"),
+            (Sky::Liuxia, "liuxia"),
+            (Sky::Xingye, "xingye"),
+        ] {
+            backend.load_panorama(sky, &root.join(directory).join("environment.json"))?;
+        }
+        if o.camera.is_some() {
+            backend.load_passthrough_material(&root.join("lingtou/theme.json"))?;
+        }
+    }
+    let feedback = backend.streams.discover_dmabuf()?;
+    ensure!(
+        o.xcb || feedback.is_some(),
+        "direct KMS device has no verified DMA-BUF timeline formats"
+    );
+    let mut supported = vec![AetherPreset::Qingkong];
+    for (sky, theme) in [
+        (Sky::Liuxia, AetherPreset::Liuxia),
+        (Sky::Xingye, AetherPreset::Xingye),
+    ] {
+        if backend.has_panorama(sky) {
+            supported.push(theme);
+        }
+    }
+    if o.camera.is_some() {
+        supported.push(AetherPreset::Lingtou);
+    }
+    let capability = backend.capabilities();
+    eprintln!(
+        "DIRECT_CAPS tracking={:?} eye_fov={:.2}x{:.2}",
+        capability.tracking_dof,
+        capability.horizontal.as_degrees(),
+        capability.vertical.as_degrees()
+    );
+    let host_fov = [
+        capability.horizontal.as_degrees() as f32,
+        capability.vertical.as_degrees() as f32,
+    ];
+    let half_fov = host_fov[0] * 0.5;
+    if o.atw {
+        return direct_scan::run(
+            o,
+            display,
+            backend,
+            feedback,
+            supported,
+            initial_sky,
+            host_fov,
+            stop,
+        );
+    }
+    let mut d = desktop(&o, feedback, &supported)?;
+    d.observe_view_bounds([-half_fov, half_fov])?;
+    if let Some(input) = &host {
+        d.host_focus(input.captured())?;
+    } else {
+        d.set_xr_focus(true);
+    }
+    d.set_ui_anchor(Some([0.; 3]));
+    let mut physical = physical_select::Seat::default();
+    let mut last = Instant::now();
+    let mut geometry = Vec::new();
+    let mut restore_serial = d.aether_restore_serial();
+    set_scheduler(o.fifo)?;
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) && o.frames.is_none_or(|end| backend.frames < end) {
             let now = Instant::now();
@@ -283,6 +313,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 backend.restore_aether(&scene, generated);
                 restore_serial = current_restore_serial;
             }
+            backend.prepare_scan(d.focus_quad_window(), true);
             if let Some(block) = generated {
                 backend.present_with_aether(&scene, block)?;
             } else {

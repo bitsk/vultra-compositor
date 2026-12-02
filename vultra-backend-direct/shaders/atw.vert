@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(location=0) in vec4 position_red;
+layout(location=1) in vec4 green_blue;
+layout(set=0,binding=10) uniform sampler2D inverse_optics;
+layout(set=0,binding=0,std140) uniform Warp {
+    vec4 delta, rotation, fov, panel_rotation, eye_rect;
+    vec4 focus_right, focus_down, focus_offset, origin;
+    ivec4 grid;
+} warp;
+layout(location=0) out vec2 history_uv[3];
+layout(location=3) out vec3 focus_uv[3];
+layout(location=6) out vec2 lens_uv[3];
+vec3 rotate_ray(vec4 q,vec3 v) { return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
+vec2 inverse_mesh(int channel,vec2 uv) {
+    float width=float(textureSize(inverse_optics,0).x);
+    vec2 clamped=clamp(uv,vec2(.5/width),vec2(1.-.5/width));
+    return textureLod(inverse_optics,vec2(clamped.x,(clamped.y+float(warp.grid.x*3+channel))/6.),0.).rg;
+}
+void main() {
+    vec2 clip=mat2(warp.panel_rotation.xy,warp.panel_rotation.zw)*position_red.xy;
+    gl_Position=vec4(clip,0.,1.);
+    vec2 optical_uv[3]=vec2[3](position_red.zw,green_blue.xy,green_blue.zw);
+    for(int c=0;c<3;c++) {
+        vec2 uv=optical_uv[c];
+        lens_uv[c]=uv;
+        vec3 ray=vec3(mix(warp.fov.xz,warp.fov.yw,uv),-1.);
+        vec3 old=rotate_ray(warp.delta,ray);
+        vec2 target=(old.xy/max(-old.z,1.e-6)-warp.fov.xz)/(warp.fov.yw-warp.fov.xz);
+        // Unity rotation maps to the exact original scanout pixel.
+        history_uv[c]=old.z>=0. ? vec2(-3.) :
+            .5*(clip+1.) + inverse_mesh(c,target) - inverse_mesh(c,uv);
+        vec3 world=rotate_ray(warp.rotation,ray);
+        vec3 normal=cross(warp.focus_down.xyz,warp.focus_right.xyz);
+        float den=dot(world,normal),dist=-dot(warp.focus_offset.xyz,normal);
+        vec2 base=.5+vec2(dot(warp.focus_offset.xyz,warp.focus_right.xyz),dot(warp.focus_offset.xyz,warp.focus_down.xyz));
+        focus_uv[c]=sign(dist)*vec3(base*den+dist*vec2(dot(world,warp.focus_right.xyz),dot(world,warp.focus_down.xyz)),den);
+    }
+}
