@@ -67,7 +67,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 22]; 2],
+    pipelines: [[vk::Pipeline; 23]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -100,7 +100,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 22]; 2],
+            pipelines: [[vk::Pipeline::null(); 23]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -282,6 +282,7 @@ impl Graphics {
             (1, shader!("panorama-mesh.spv"), shader!("panorama-sky.spv")),
             (3, layer, shader!("glass.spv")),
             (4, layer, shader!("window.spv")),
+            (22, layer, shader!("flat-window.spv")),
             (5, layer, shader!("rank-glass.spv")),
             (6, layer, shader!("rank-window.spv")),
             (10, shader!("planar-mesh.spv"), shader!("planar-window.spv")),
@@ -338,7 +339,7 @@ impl Graphics {
                 frag_stage,
             ];
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
-                if slot < 3 || slot >= 16 {
+                if slot < 3 || (16..=21).contains(&slot) {
                     &background
                 } else {
                     &dual_source
@@ -349,7 +350,7 @@ impl Graphics {
                     continue;
                 }
                 let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(i == 0 && (slot < 15 || slot == 16))
+                    .depth_test_enable(i == 0 && (slot < 15 || slot == 16 || slot == 22))
                     .depth_write_enable(i == 0 && slot == 16)
                     .depth_compare_op(vk::CompareOp::LESS);
                 let info = vk::GraphicsPipelineCreateInfo::default()
@@ -901,7 +902,7 @@ impl DirectRenderer {
                     };
                     let planar = texture.is_some()
                         && surface.frame.curve == 0.
-                        && (!surface.glass_edge || self.scene_optimizations)
+                        && !surface.glass_edge
                         && matches!(surface.effect, SurfaceEffect::None);
                     let pipeline = match (group, planar) {
                         (_, _) if backdrop => {
@@ -915,6 +916,10 @@ impl DirectRenderer {
                         }
                         (_, _) if projection_sky => 20,
                         (_, _) if fused => 15,
+                        (3, false) if self.scene_optimizations
+                            && texture.is_some()
+                            && surface.frame.curve == 0.
+                            && matches!(surface.effect, SurfaceEffect::None) => 22,
                         (3, true) => 10,
                         (11, true) => 14,
                         _ => group + usize::from(texture.is_some()),
@@ -972,7 +977,7 @@ impl DirectRenderer {
                     });
                     stats.optical_draws += 1;
                     stats.generic_windows += usize::from(pipelines[i] == 4);
-                    stats.planar_windows += usize::from(pipelines[i] == 10);
+                    stats.planar_windows += usize::from(matches!(pipelines[i], 10 | 22));
                     stats.ordered_draws += usize::from(!ranked);
                     stats.submitted_indices += u64::from(count);
                     stats.surface_pixels[eye_index] +=

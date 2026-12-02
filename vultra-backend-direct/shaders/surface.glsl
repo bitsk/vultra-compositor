@@ -31,7 +31,13 @@ bool intersect_shape(Shape s, vec3 origin, vec3 dir, out Hit hit) {
     vec3 rel = origin - s.center_radius.xyz;
     vec2 o = vec2(dot(rel, right), dot(rel, normal) - s.center_radius.w);
     vec2 d = vec2(dot(dir, right), dot(dir, normal));
-    float width = s.right_width.w, height = s.down_height.w, r = s.center_radius.w;
+    float width = s.right_width.w, height = s.down_height.w;
+#ifdef FLAT_WINDOW
+    // Use exactly the per-fragment ray/UV arithmetic of a generic flat hit.
+    const float r = 0.;
+#else
+    float r = s.center_radius.w;
+#endif
     float across;
     if (r == 0.0) {
         if (abs(d.y) < 1e-6) return false;

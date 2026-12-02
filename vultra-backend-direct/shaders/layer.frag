@@ -133,21 +133,12 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     // The L1 norm bounds the footprint length. Inside this rectangle SDF
     // coverage is exactly one, independent of the rounded-corner radius.
     float footprint=max(dot(abs(dx_px),vec2(1.)),dot(abs(dy_px),vec2(1.)));
-    bool rim_enabled = (int(s.material.y) & 1) != 0;
-    if (max(q.x,q.y) < -(rim_enabled ? 1.5 : .5)*max(footprint,1e-4))
+    if (max(q.x,q.y) < -.5*max(footprint,1e-4))
         return texture_channel(c,s,int(s.material.y),uv,du,dv);
     float edge=min(max(q.x,q.y),0.)+length(max(q,0.))-s.pixels.z;
     if (edge>0.) return vec2(0.);
     float px=max(max(length(dx_px),length(dy_px)),1e-4);
-    vec2 layer=texture_channel(c,s,int(s.material.y),uv,du,dv);
-    if (rim_enabled && layer.y<1. && edge > -1.5*px) {
-        float rim=1.-smoothstep(.5,1.5,-edge/px);
-        vec3 point=s.center_radius.xyz+(uv.x-.5)*s.right_width.w*s.right_width.xyz
-                                     +(uv.y-.5)*s.down_height.w*s.down_height.xyz;
-        vec3 normal=cross(s.down_height.xyz,s.right_width.xyz);
-        layer+=(1.-layer.y)*rim*glass_channel(c,s,normal,point-eye.origin.xyz,rim);
-    }
-    return layer*clamp(.5-edge/px,0.,1.);
+    return texture_channel(c,s,int(s.material.y),uv,du,dv)*clamp(.5-edge/px,0.,1.);
 #else
     Hit h;
     if (!intersect_shape(s,eye.origin.xyz,ray,h) ||

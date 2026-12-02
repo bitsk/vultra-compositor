@@ -75,6 +75,7 @@ fn main() {
             ][..],
         ),
         ("layer.frag", "window.spv", &["-DTEXTURE_INPUT"][..]),
+        ("layer.frag", "flat-window.spv", &["-DTEXTURE_INPUT", "-DFLAT_WINDOW"][..]),
         (
             "mesh.vert",
             "planar-band-mesh.spv",
