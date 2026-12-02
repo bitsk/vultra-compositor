@@ -21,6 +21,16 @@ bool inside_lens(vec2 optical) {
 }
 
 layout(push_constant) uniform Eye { vec4 rotation, origin, fov, panel_rotation; ivec4 draw; } eye;
+#ifdef HAS_PANORAMA
+// Angular projection uses green and the interpolated chromatic offsets. Only
+// the polar cap needs world rays reconstructed at the red and blue lens UVs.
+vec3 calibrated_ray(vec2 uv) {
+    vec3 v=vec3(mix(eye.fov.x,eye.fov.y,uv.x),mix(eye.fov.z,eye.fov.w,uv.y),-1.);
+    return v+2.*cross(eye.rotation.xyz,cross(eye.rotation.xyz,v)+eye.rotation.w*v);
+}
+vec3 calibrated_red() { return calibrated_ray(red_blue_uv.xy); }
+vec3 calibrated_blue() { return calibrated_ray(red_blue_uv.zw); }
+#endif
 void main() {
     float alpha = OUTPUT_COVERAGE && inside_lens(green_uv) ? scene.sky[0].a : float(!OUTPUT_COVERAGE);
     if (eye.draw.w >= 0) alpha=0.;
@@ -33,7 +43,7 @@ void main() {
     bvec3 coverage=bvec3(inside_lens(red_blue_uv.xy),inside_lens(green_uv),inside_lens(red_blue_uv.zw));
     vec3 colour=vec3(0.);
     if (any(coverage)) {
-        colour=panorama_rgb(red_ray,green_ray,blue_ray);
+        colour=panorama_rgb(vec3(0.),green_ray,vec3(0.));
         colour=mix(vec3(0.),mix(sky_radiance,colour,scene.settings.y),coverage);
     }
     out_color=vec4(colour,alpha);

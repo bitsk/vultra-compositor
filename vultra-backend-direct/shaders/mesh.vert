@@ -31,12 +31,12 @@ layout(location=8) out vec3 backdrop_b;
 #ifdef HAS_PANORAMA
 layout(location=9) out vec4 angular_g;
 layout(location=10) out vec4 chromatic_offset;
-layout(location=11) out float horizontal_g;
+layout(location=11) out vec2 radial_g;
 // Interpolating angle times radius gives the angle of the interpolated
 // direction through second order. Two longitude charts put each cut behind
 // the other chart's selected hemisphere.
-vec4 angular(vec3 r,out float h) {
-    h=length(r.xz);
+vec4 angular(vec3 r,out vec2 radius) {
+    float h=length(r.xz);
     float len=length(r);
     float lon=atan(r.x,-r.z)/6.28318530718;
     // A vertex exactly on the equator must carry the one-sided residual
@@ -46,7 +46,11 @@ vec4 angular(vec3 r,out float h) {
     // Some backends have a one-sided approximation error at the equator.
     // Interpolate its magnitude, then restore the physical side per ray.
     float latitude_residual=((lat-.5)+a/3.14159265359)*len;
-    return vec4(lon*h,(lon<0.?lon+1.:lon)*h,latitude_residual,len);
+    // The second term converts the horizontal squared-length residual
+    // back to a latitude correction after raster interpolation.
+    radius=vec2(h, r.y/(6.28318530718*max(h,1e-12)*dot(r,r)));
+    float weighted_latitude=.5*len+sign(r.y)*latitude_residual-r.y/3.14159265359;
+    return vec4(lon*h,(lon<0.?lon+1.:lon)*h,weighted_latitude,len);
 }
 // A calibrated red or blue ray differs only slightly from the green ray.
  // Measuring their angular difference in the local tangent frame is continuous
@@ -113,9 +117,9 @@ void main() {
     green_ray = world_ray(green_blue.xy);
     blue_ray = world_ray(green_blue.zw);
 #ifdef HAS_PANORAMA
-    angular_g=angular(green_ray,horizontal_g);
-    chromatic_offset=vec4(chromatic_arc(red_ray,green_ray,horizontal_g),
-                          chromatic_arc(blue_ray,green_ray,horizontal_g));
+    angular_g=angular(green_ray,radial_g);
+    chromatic_offset=vec4(chromatic_arc(red_ray,green_ray,radial_g.x),
+                          chromatic_arc(blue_ray,green_ray,radial_g.x));
 #endif
 #ifndef OPAQUE_CORE
     green_uv = green_blue.xy;

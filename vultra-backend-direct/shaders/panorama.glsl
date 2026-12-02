@@ -17,7 +17,11 @@ float camera_colour(int channel,vec3 projected) {
 #ifdef HAS_PANORAMA
 layout(location=9) in vec4 angular_g;
 layout(location=10) in vec4 chromatic_offset;
-layout(location=11) in float horizontal_g;
+layout(location=11) in vec2 radial_g;
+#ifndef WINDOW_BACKDROP
+vec3 calibrated_red();
+vec3 calibrated_blue();
+#endif
 // Odd minimax atan on a reduced octant; reflection handles both poles and
 // the longitude cut without interpolating wrapped texture coordinates.
 float longitude(float y,float x) {
@@ -45,16 +49,21 @@ vec2 polar_uv(vec3 ray) {
 }
 vec3 panorama_rgb(vec3 red, vec3 green, vec3 blue) {
     const float pi=3.14159265359;
-    float h=length(green.xz);
+    float h2=dot(green.xz,green.xz);
     vec2 r,g,b;
-    if (h < .25 * angular_g.w) {
+    if (h2 < .0625*angular_g.w*angular_g.w) {
         // Longitude becomes singular close to a pole. A whole cap uses the
         // calibrated world-space rays, including the pole-crossing triangles.
+#ifdef WINDOW_BACKDROP
         r=polar_uv(red); g=polar_uv(green); b=polar_uv(blue);
+#else
+        r=polar_uv(calibrated_red()); g=polar_uv(green); b=polar_uv(calibrated_blue());
+#endif
     } else {
-        float lon=(green.z>0.?angular_g.y:angular_g.x)/horizontal_g;
-        float lat=.5+(sign(green.y)*angular_g.z-green.y/pi)/angular_g.w
-            +(h-horizontal_g)*green.y/(pi*dot(green,green));
+        float lon=(green.z>0.?angular_g.y:angular_g.x)/radial_g.x;
+        // h-H = (h²-H²)/(h+H); the residual is already second order
+        // on a calibrated triangle. Its smooth coefficient comes from vertices.
+        float lat=angular_g.z/angular_g.w+(h2-radial_g.x*radial_g.x)*radial_g.y;
         g=vec2(lon,lat);
         r=g+chromatic_offset.xy;
         b=g+chromatic_offset.zw;
