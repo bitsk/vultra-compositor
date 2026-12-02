@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define COMPANION_FRAGMENT
 #include "scene_block.glsl"
+#include "companion.glsl"
 #include "source_color.glsl"
 layout(push_constant) uniform Eye {
     vec4 rotation, origin, fov, panel_rotation;
@@ -135,6 +137,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     Hit h;
     if (!intersect_shape(s,eye.origin.xyz,ray,h) ||
         !in_rank(h.t,i,optical,ray)) return vec2(0.);
+    if (s.effect.x>0.) return shade_companion(c,s,h,ray);
     if (s.material.x == -2.) return glass_channel(c,s,h,ray,0.);
     vec2 du=uv_gradient(s,h,ray,dx), dv=uv_gradient(s,h,ray,dy);
     float px=max(max(length(du*s.pixels.xy),length(dv*s.pixels.xy)),1e-4);
@@ -144,6 +147,14 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
 #ifdef TEXTURE_INPUT
     vec2 layer = texture_channel(c, s, flags, h.uv, du, dv);
     if (rim>0. && layer.y<1.) layer+=(1.-layer.y)*rim*glass_channel(c,s,h,ray,rim);
+    if(s.effect.x<0.){
+        float angle=6.2831853*dot(h.uv,vec2(.65,.35))-s.effect.y;
+        float wave=.5+.5*cos(angle);
+        float fresnel=pow(1.-clamp(abs(dot(normalize(ray),h.normal)),0.,1.),3.);
+        float edge=1.-smoothstep(.25,1.75,-h.edge/px);
+        float pulse=edge*(.09+(.10+.10*fresnel)*wave*wave);
+        layer=(1.-pulse)*layer+pulse*vec2(mix(scene.accent[c],1.,.6),1.);
+    }
     return layer*coverage;
 #else
     return glass_channel(c,s,h,ray,rim)*coverage;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Records the desktop directly into its owner's active sRGB scanout render pass.
 mod backend;
+mod companion;
 mod native;
 mod optical_indices;
 pub use backend::Backend;
@@ -13,7 +14,9 @@ mod scene;
 mod static_islands;
 #[cfg(test)]
 mod visibility_tests;
-pub use scene::{Eye, IslandPatch, MAX_SURFACES, Panorama, Surface, Texture, VisibilityStats};
+pub use scene::{
+    Eye, IslandPatch, MAX_SURFACES, Panorama, Surface, SurfaceEffect, Texture, VisibilityStats,
+};
 pub use xr_component_ipc::{AetherPreset, AetherUniformBlock};
 
 use anyhow::{Context, Result};
@@ -56,6 +59,7 @@ impl Drop for Shaders<'_> {
 
 struct Graphics {
     gpu: Rc<Gpu>,
+    companions: companion::Meshes,
     depth_sampler: vk::Sampler,
     projection_sampler: vk::Sampler,
     descriptors: vk::DescriptorSetLayout,
@@ -85,6 +89,7 @@ impl Graphics {
         coverage: bool,
     ) -> Result<Self> {
         let mut g = Self {
+            companions: companion::Meshes::new(Rc::clone(&gpu))?,
             gpu,
             depth_sampler: vk::Sampler::null(),
             projection_sampler: vk::Sampler::null(),
@@ -107,6 +112,11 @@ impl Graphics {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(9)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -393,6 +403,10 @@ impl Slot {
                 descriptor_count: capacity as u32,
             },
             vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: capacity as u32,
+            },
+            vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: (capacity
                     * if graphics.depth_sampler == vk::Sampler::null() {
@@ -436,6 +450,16 @@ pub struct DirectRenderer {
 }
 
 impl DirectRenderer {
+    /// Attach the existing companion meshes after latching the two real eye views.
+    pub fn append_companion(
+        &self,
+        companion: Option<hyperspace_scene::backend::CompanionScene<'_>>,
+        eyes: &[Eye; 2],
+        surfaces: &mut Vec<Surface>,
+    ) -> Option<xr_agent_avatar::Presentation> {
+        self.graphics.companions.append(companion?, eyes, surfaces)
+    }
+
     pub fn new(
         gpu: Rc<Gpu>,
         render_passes: [vk::RenderPass; 2],
@@ -547,7 +571,18 @@ impl DirectRenderer {
         extent: vk::Extent2D,
     ) -> Result<VisibilityStats> {
         self.retire(slot)?;
-        self.record(cmd, slot, eyes, surfaces, theme, panorama, None, None, extent, |_| {})
+        self.record(
+            cmd,
+            slot,
+            eyes,
+            surfaces,
+            theme,
+            panorama,
+            None,
+            None,
+            extent,
+            |_| {},
+        )
     }
 
     pub(crate) fn retire(&mut self, slot: usize) -> Result<()> {
@@ -603,14 +638,22 @@ impl DirectRenderer {
         let uniform = [vk::DescriptorBufferInfo::default()
             .buffer(slot.uniform.handle)
             .range(size_of::<Scene>() as u64)];
+        let meshes = [self.graphics.companions.descriptor()];
         let writes: Vec<_> = sets
             .iter()
-            .map(|&set| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                    .buffer_info(&uniform)
+            .flat_map(|&set| {
+                [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                        .buffer_info(&uniform),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(9)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&meshes),
+                ]
             })
             .collect();
         unsafe { device.update_descriptor_sets(&writes, &[]) };
@@ -649,12 +692,12 @@ impl DirectRenderer {
             let backdrop = projections.is_none()
                 && regions.len() == 1
                 && matches!(regions[0].surfaces.as_slice(), [s] if s.texture.is_some()
-                    && s.frame.curve == 0. && !s.glass_edge
+                    && s.frame.curve == 0. && !s.glass_edge && matches!(s.effect, SurfaceEffect::None)
                     && (camera.is_some() || grid.surface_mesh(eye,s.frame).is_some_and(|(r,_,_)| r == area)))
                 && (camera.is_some() || panorama.is_some() || theme.sky != [[0.; 4]; 3]);
             let projection_sky = projections.is_some_and(|p| p.count == 1)
                 && regions.len() == 1
-                && matches!(regions[0].surfaces.as_slice(), [s] if s.texture.is_some() && s.frame.curve==0. && !s.glass_edge)
+                && matches!(regions[0].surfaces.as_slice(), [s] if s.texture.is_some() && s.frame.curve==0. && !s.glass_edge && matches!(s.effect, SurfaceEffect::None))
                 && panorama.is_none()
                 && camera.is_none();
             if !projection_sky
@@ -705,7 +748,7 @@ impl DirectRenderer {
                 let ranked = !ordered || p > 1;
                 let fused = p == 1
                     && matches!(region.surfaces.as_slice(),
-                    [s] if s.frame.curve == 0. && s.texture.is_some() && !s.glass_edge);
+                    [s] if s.frame.curve == 0. && s.texture.is_some() && !s.glass_edge && matches!(s.effect, SurfaceEffect::None));
                 let (mut scene, _) = Scene::pack(
                     &region.surfaces,
                     region.bounds,
@@ -730,13 +773,13 @@ impl DirectRenderer {
                 next += n + p;
                 let mut scissors = Vec::with_capacity(n);
                 for surface in &region.surfaces {
-                    let frame = surface.bounds_frame();
+                    let frame = (surface.bounds_frame(), surface.volume_radius());
                     let scissor = surface_meshes
                         .iter()
                         .find(|(f, _)| *f == frame)
                         .map(|(_, rect)| *rect)
                         .unwrap_or_else(|| {
-                            let rect = grid.surface_mesh(eye, frame);
+                            let rect = grid.surface_mesh_with_volume(eye, frame.0, frame.1);
                             surface_meshes.push((frame, rect));
                             rect
                         });
@@ -809,8 +852,10 @@ impl DirectRenderer {
                     } else {
                         3
                     };
-                    let planar =
-                        texture.is_some() && surface.frame.curve == 0. && !surface.glass_edge;
+                    let planar = texture.is_some()
+                        && surface.frame.curve == 0.
+                        && !surface.glass_edge
+                        && matches!(surface.effect, SurfaceEffect::None);
                     let pipeline = match (group, planar) {
                         (_, _) if backdrop => {
                             if camera.is_some() {

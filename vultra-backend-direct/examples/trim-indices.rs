@@ -121,6 +121,7 @@ fn export_single_windows(prefix: &str, grids: &[OpticalGrid; 2], half: u32) -> R
             island: None,
             corner_radius_px: 0.,
             glass_edge: false,
+            effect: Default::default(),
             tint: [1.; 4],
             coverage: Default::default(),
         };
@@ -196,6 +197,7 @@ fn export_tiles(
                 coverage: Default::default(),
                 corner_radius_px: 0.,
                 glass_edge: false,
+                effect: Default::default(),
             })
         })
         .collect();

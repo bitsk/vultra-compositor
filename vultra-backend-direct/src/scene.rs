@@ -96,9 +96,41 @@ pub struct Surface {
     pub tint: [f32; 4],
     /// None denotes analytical glass, which consumes no texture slot.
     pub texture: Option<Texture>,
+    pub effect: SurfaceEffect,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum SurfaceEffect {
+    #[default]
+    None,
+    DeicticRim(f32),
+    Mesh {
+        radius: f32,
+        root: u32,
+        progress: Option<f32>,
+        opacity: f32,
+    },
+}
+
+impl SurfaceEffect {
+    pub fn deixis(surface: &str, target: Option<&str>, time_ns: i64) -> Self {
+        if target.is_some() && surface.strip_prefix("window:") == target {
+            let phase = time_ns.rem_euclid(4_000_000_000) as f32 * (std::f32::consts::TAU / 4e9);
+            Self::DeicticRim(phase)
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl Surface {
+    pub(crate) fn volume_radius(self) -> Option<f32> {
+        match self.effect {
+            SurfaceEffect::Mesh { radius, .. } => Some(radius),
+            _ => None,
+        }
+    }
+
     pub(crate) fn bounds_frame(&self) -> Frame {
         let Some(patch) = self.island else {
             return self.frame;
@@ -122,6 +154,7 @@ pub(crate) struct Shape {
     pixels: [f32; 4],
     material: [f32; 4],
     tint: [f32; 4],
+    effect: [f32; 4],
 }
 #[repr(C, align(16))]
 pub(crate) struct Scene {
@@ -225,6 +258,16 @@ impl Scene {
                     f32::from_bits(s.coverage.empty[1]),
                 ],
                 tint: s.tint,
+                effect: match s.effect {
+                    SurfaceEffect::None => [0.; 4],
+                    SurfaceEffect::DeicticRim(phase) => [-1., phase, 0., 0.],
+                    SurfaceEffect::Mesh {
+                        radius,
+                        root,
+                        progress,
+                        opacity,
+                    } => [radius, root as f32, progress.unwrap_or(-1.), opacity],
+                },
             };
             if let Some(p) = s
                 .island

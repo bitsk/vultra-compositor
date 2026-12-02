@@ -4,8 +4,8 @@ use ash::vk;
 use hyperspace_scene::{
     Geometry, SurfaceSource,
     backend::{
-        BlendMode, CompositorBackend, DeviceCapabilityProfile, FieldOfView, FormFactor, Scene, Sky,
-        TrackingDof,
+        BlendMode, CompanionModel, CompanionScene, CompositorBackend, DeviceCapabilityProfile,
+        FieldOfView, FormFactor, Scene, Sky, TrackingDof,
     },
     spatial::Frame,
 };
@@ -135,6 +135,7 @@ fn intel_device() -> Result<(Rc<Gpu>, Arc<ValidationStats>)> {
 #[derive(Default)]
 struct Readback {
     frames: usize,
+    skins: Vec<[(usize, u64); 2]>,
 }
 
 impl Encoder for Readback {
@@ -157,7 +158,7 @@ impl Encoder for Readback {
         let fd = image.fds[0].as_raw_fd();
         let plane = &image.planes[0];
         let length = plane.offset as usize + plane.stride as usize * image.height as usize;
-        let read = unsafe {
+        let (read, footprints) = unsafe {
             let start = libc::_IOW::<u64>(u32::from(b'b'), 0);
             assert_eq!(libc::ioctl(fd, start, &1u64), 0); // DMA_BUF_SYNC_START|READ
             let p = libc::mmap(
@@ -188,18 +189,45 @@ impl Encoder for Readback {
                 pixel(43, 32),
                 pixel(107, 32),
             ];
+            let footprints = [0, 64].map(|start| {
+                let mut count = 0;
+                let mut sum = 0;
+                for y in 0..64 {
+                    for x in 0..64 {
+                        let bgra = pixel(start + x, y);
+                        if bgra[3] > 0 {
+                            count += 1;
+                            sum += (1 + x as u64 + 64 * y as u64)
+                                * u64::from(u32::from_le_bytes(bgra));
+                        }
+                    }
+                }
+                (count, sum)
+            });
             assert_eq!(libc::munmap(p, length), 0);
             assert_eq!(libc::ioctl(fd, start, &5u64), 0); // DMA_BUF_SYNC_END|READ
-            result
+            (result, footprints)
         };
         assert_eq!(&read[..2], &[[0; 4]; 2]);
         if self.frames == 0 {
             assert_eq!(&read[2..], &[[0; 4]; 6]);
-        } else {
+        } else if self.frames == 1 {
             assert_eq!(read[2], read[3]);
             assert!((85..90).contains(&read[2][3]));
             assert!(read[2][2] > read[2][0]);
             assert_eq!(&read[4..], &[[0; 4], read[2], read[2], [0; 4]]);
+        } else {
+            assert!(
+                footprints
+                    .iter()
+                    .all(|(count, _)| *count > 0 && *count <= 100)
+            );
+            assert!(self.skins.iter().all(|previous| *previous != footprints));
+            self.skins.push(footprints);
+            eprintln!(
+                "WIVRN_COMPANION_PIXELS {:?} {:?}",
+                footprints[0], footprints[1]
+            );
         }
         self.frames += 1;
         eprintln!(
@@ -251,6 +279,7 @@ fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
         updated_panels: None,
         theme: Sky::Clear,
         panorama_visible: false,
+        companion: None,
     };
     backend.present(&scene)?;
     let glass = Geometry {
@@ -276,6 +305,42 @@ fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
     };
     scene.surfaces = std::slice::from_ref(&glass);
     backend.present(&scene)?;
+    scene.surfaces = &[];
+    let dock = Frame::new([0., -0.25, -0.85], [0.2, 0.05], [200., 50.], [0.; 3]);
+    let mut companion = CompanionScene {
+        model: CompanionModel::Crystal,
+        dock,
+        focus: None,
+        target: None,
+        progress: None,
+        fullscreen: false,
+    };
+    for model in [
+        CompanionModel::Crystal,
+        CompanionModel::Bird,
+        CompanionModel::Porcelain,
+    ] {
+        companion.model = model;
+        scene.companion = Some(companion);
+        backend.present(&scene)?;
+    }
+    companion.progress = Some(0.65);
+    scene.companion = Some(companion);
+    backend.present(&scene)?;
+    backend.set_views(views.map(|mut view| {
+        view.fov = [-0.40, 0.40, 0.50, -0.50];
+        view
+    }));
+    backend.present(&scene)?;
+    backend.set_views(views);
+    companion.fullscreen = true;
+    scene.companion = Some(companion);
+    backend.present(&scene)?;
+    companion.fullscreen = false;
+    companion.model = CompanionModel::Dot;
+    companion.dock.position[1] = -0.2232;
+    scene.companion = Some(companion);
+    backend.present(&scene)?;
     backend.finish()?;
     drop(backend);
     use std::sync::atomic::Ordering::Relaxed;
@@ -287,6 +352,105 @@ fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
     let fd_after = std::fs::read_dir("/proc/self/fd")?.count();
     assert_eq!(fd_before, fd_after);
     eprintln!("WIVRN_ENCODER_FD_DELTA {}", fd_after - fd_before);
+    ensure!(counts == (0, 0), "Vulkan validation reported {counts:?}");
+    Ok(())
+}
+
+struct Vaapi;
+
+impl Encoder for Vaapi {
+    fn submit(&mut self, frame: StereoFrame) -> Result<EncoderRelease> {
+        use std::os::unix::process::CommandExt;
+
+        let image = frame.image;
+        assert_eq!(image.modifier, 0x0100_0000_0000_0002);
+        assert_eq!(image.fds.len(), 1);
+        assert_eq!(image.planes.len(), 1);
+        if let Some(fence) = &frame.acquire {
+            let mut readable = libc::pollfd {
+                fd: fence.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut readable, 1, 3000) }, 1);
+            assert_ne!(readable.revents & libc::POLLIN, 0);
+        }
+
+        let raw = image.fds[0].as_raw_fd();
+        let plane = &image.planes[0];
+        const INHERITED_DMABUF: i32 = 100;
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/host_vaapi.py"))
+            .args([
+                INHERITED_DMABUF.to_string(),
+                image.width.to_string(),
+                image.height.to_string(),
+                plane.offset.to_string(),
+                plane.stride.to_string(),
+            ]);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(raw, INHERITED_DMABUF) < 0
+                    || libc::fcntl(INHERITED_DMABUF, libc::F_SETFD, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        ensure!(
+            command.status()?.success(),
+            "VAAPI DMA-BUF encode probe failed"
+        );
+        Ok(EncoderRelease::Complete)
+    }
+}
+
+#[test]
+#[ignore = "requires Intel Vulkan, Khronos validation and GStreamer 1.28 VA/GI plugins"]
+fn encode_tiled_vultra_dmabuf_with_intel_vaapi() -> Result<()> {
+    let fd_before = std::fs::read_dir("/proc/self/fd")?.count();
+    let (gpu, stats) = intel_device()?;
+    let profile = DeviceCapabilityProfile {
+        form_factor: FormFactor::WirelessStreamHmd,
+        tracking_dof: TrackingDof::Six,
+        horizontal: FieldOfView::degrees(90.).unwrap(),
+        vertical: FieldOfView::degrees(90.).unwrap(),
+        supported_blend_modes: vec![BlendMode::AlphaBlend],
+        input_capabilities: Vec::new(),
+    };
+    let views = [-0.032, 0.032].map(|x| View {
+        rotation_xyzw: [0., 0., 0., 1.],
+        position: [x, 0., 0.],
+        fov: [-1., 1., 1., -1.],
+    });
+    let format = DmabufFormat {
+        fourcc: u32::from_le_bytes(*b"AR24"),
+        modifier: 0x0100_0000_0000_0002,
+        memory_planes: 1,
+    };
+    let mut backend = Backend::new(gpu, [160, 240], format, profile, views, None, Vaapi)?;
+    let scene = Scene {
+        surfaces: &[],
+        updated_panels: None,
+        theme: Sky::Qingkong,
+        panorama_visible: false,
+        companion: None,
+    };
+    backend.present(&scene)?;
+    backend.finish()?;
+    drop(backend);
+    let fd_after = std::fs::read_dir("/proc/self/fd")?.count();
+    assert_eq!(fd_before, fd_after);
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = (stats.errors.load(Relaxed), stats.warnings.load(Relaxed));
+    eprintln!(
+        "VAAPI_EXPORT_VALIDATION errors={} warnings={} fd_delta={}",
+        counts.0,
+        counts.1,
+        fd_after - fd_before,
+    );
     ensure!(counts == (0, 0), "Vulkan validation reported {counts:?}");
     Ok(())
 }

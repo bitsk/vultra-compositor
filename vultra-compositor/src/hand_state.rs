@@ -21,21 +21,24 @@ pub struct HandState {
 
 impl HandState {
     pub fn aim_ray(&self) -> Option<([f32; 3], [f32; 3])> {
-        let pose = self.aim?;
-        let q = pose.orientation;
-        let p = pose.position;
-        let mut direction = [
-            -2. * (q.x * q.z + q.w * q.y),
-            -2. * (q.y * q.z - q.w * q.x),
-            -1. + 2. * (q.x * q.x + q.y * q.y),
-        ];
-        let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if !length.is_finite() || length < 0.0001 {
-            return None;
-        }
-        for v in &mut direction {
-            *v /= length;
-        }
-        Some(([p.x, p.y, p.z], direction))
+        pose_ray(self.aim?)
     }
+}
+
+pub fn pose_ray(pose: xr::Posef) -> Option<([f32; 3], [f32; 3])> {
+    let q = pose.orientation;
+    let p = pose.position;
+    let mut direction = [
+        -2. * (q.x * q.z + q.w * q.y),
+        -2. * (q.y * q.z - q.w * q.x),
+        -1. + 2. * (q.x * q.x + q.y * q.y),
+    ];
+    let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !length.is_finite() || length < 0.0001 {
+        return None;
+    }
+    for v in &mut direction {
+        *v /= length;
+    }
+    Some(([p.x, p.y, p.z], direction))
 }

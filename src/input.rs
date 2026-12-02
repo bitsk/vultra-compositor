@@ -3,7 +3,7 @@ use crate::desktop::Desktop;
 use anyhow::{Context, Result};
 use openxr as xr;
 use std::time::Instant;
-use vultra_compositor::hand_state::HandState;
+use vultra_compositor::hand_state::{HandState, pose_ray};
 
 const SOURCES: [&str; 2] = ["controller_ray:left", "controller_ray:right"];
 
@@ -40,6 +40,7 @@ pub struct Input {
     stick: xr::Action<xr::Vector2f>,
     spaces: [xr::Space; 2],
     grip_spaces: [xr::Space; 2],
+    gaze: Option<(xr::Action<xr::Posef>, xr::Space)>,
     hands: [xr::Path; 2],
     profiles: [xr::Path; 2],
     profile_is_hand: [bool; 2],
@@ -263,6 +264,21 @@ impl Input {
                 )
                 .context("bind runtime hand interaction actions")?;
         }
+        let gaze = if instance.exts().ext_eye_gaze_interaction.is_some() {
+            let action = set.create_action::<xr::Posef>("gaze", "Eye gaze", &[])?;
+            instance
+                .suggest_interaction_profile_bindings(
+                    instance.string_to_path("/interaction_profiles/ext/eye_gaze_interaction")?,
+                    &[xr::Binding::new(
+                        &action,
+                        instance.string_to_path("/user/eyes_ext/input/gaze_ext/pose")?,
+                    )],
+                )
+                .context("bind runtime eye gaze interaction")?;
+            Some(action)
+        } else {
+            None
+        };
         eprintln!("XR_INIT_STAGE=input-attach-action-sets STATUS=begin");
         session
             .attach_action_sets(&[&set])
@@ -283,6 +299,12 @@ impl Input {
             grip.create_space(session, hands[0], xr::Posef::IDENTITY)?,
             grip.create_space(session, hands[1], xr::Posef::IDENTITY)?,
         ];
+        let gaze = gaze
+            .map(|action| {
+                let space = action.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)?;
+                Ok::<_, xr::sys::Result>((action, space))
+            })
+            .transpose()?;
         Ok(Self {
             sync_span: None,
             read_spans: [None; 2],
@@ -301,6 +323,7 @@ impl Input {
             stick,
             spaces,
             grip_spaces,
+            gaze,
             hands,
             profiles: [xr::Path::NULL; 2],
             profile_is_hand: [false; 2],
@@ -453,6 +476,7 @@ impl Input {
             self.cancel_hand(hand, desktop, "input source changed");
         }
         self.last_hover = [None, None];
+        desktop.observe_gaze(None);
     }
 
     pub fn cancel_for_recenter(&mut self, desktop: &mut Desktop) {
@@ -460,6 +484,7 @@ impl Input {
             self.cancel_hand(hand, desktop, "desktop recentered");
         }
         self.last_hover = [None, None];
+        desktop.observe_gaze(None);
     }
 
     pub fn update(
@@ -566,6 +591,7 @@ impl Input {
                 self.cancel_hand(hand, desktop, "XR focus lost");
             }
             self.last_hover = [None, None];
+            desktop.observe_gaze(None);
             return Ok(());
         }
         let sync_start = crate::timeline::now();
@@ -577,6 +603,20 @@ impl Input {
             }
             return Err(error.into());
         }
+
+        let gaze = match &self.gaze {
+            Some((action, space)) => {
+                let (pose, flags) = Self::pose(action, space, xr::Path::NULL, session, base, time)?;
+                let tracked = xr::SpaceLocationFlags::ORIENTATION_TRACKED
+                    | xr::SpaceLocationFlags::POSITION_TRACKED;
+                (flags & tracked.into_raw() == tracked.into_raw())
+                    .then_some(pose)
+                    .flatten()
+                    .and_then(pose_ray)
+            }
+            None => None,
+        };
+        desktop.observe_gaze(gaze);
 
         let mut menu_cancelled = false;
         let mut rays = [None; 2];
@@ -699,7 +739,7 @@ impl Input {
                     _ => 272,
                 };
                 if button == 272 {
-                    desktop.ray(ray.origin, ray.direction, phase, SOURCES[hand])
+                    desktop.ray_controller_select(ray.origin, ray.direction, phase, SOURCES[hand])
                 } else {
                     desktop.ray_button(ray.origin, ray.direction, phase, SOURCES[hand], button)
                 }

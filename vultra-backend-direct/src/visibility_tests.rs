@@ -26,6 +26,7 @@ fn island(curve: f32) -> Vec<Surface> {
                 coverage: hyperspace_scene::coverage::AlphaCoverage::default(),
                 corner_radius_px: 0.,
                 glass_edge: false,
+                effect: Default::default(),
                 tint: [1.; 4],
             })
         })
@@ -301,6 +302,7 @@ fn export_island_readback_scenes() -> anyhow::Result<()> {
                 island: None,
                 corner_radius_px: 0.,
                 glass_edge: false,
+                effect: Default::default(),
                 tint: [1.; 4],
                 coverage: Default::default(),
             };

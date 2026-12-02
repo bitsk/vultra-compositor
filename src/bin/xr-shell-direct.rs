@@ -271,6 +271,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 updated_panels: changed.map(|_| d.prepared_panels()),
                 theme: sky,
                 panorama_visible: backend.has_panorama(sky),
+                companion: d.companion_scene(),
             };
             let current_restore_serial = d.aether_restore_serial();
             if restore_serial != current_restore_serial {
@@ -282,6 +283,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             } else {
                 backend.present(&scene)?;
             }
+            d.observe_cognitive_avatar(backend.last_companion());
             geometry.truncate(scene_len);
         }
         Ok(())

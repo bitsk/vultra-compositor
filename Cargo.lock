@@ -378,6 +378,7 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "sha2",
  "xr-agent-avatar",
  "xr-component-ipc",
  "xr-protocols",
@@ -1036,6 +1037,7 @@ dependencies = [
  "libloading 0.8.9",
  "vultra-compositor",
  "vultra-gpu",
+ "xr-agent-avatar",
  "xr-component-ipc",
 ]
 
@@ -1050,6 +1052,7 @@ dependencies = [
  "vultra-backend-direct",
  "vultra-compositor",
  "vultra-gpu",
+ "xr-agent-avatar",
  "xr-component-ipc",
 ]
 

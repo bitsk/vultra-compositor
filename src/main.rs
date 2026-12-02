@@ -426,6 +426,7 @@ fn render_session(
     let mut extensions = xr::ExtensionSet::default();
     extensions.khr_vulkan_enable2 = true;
     extensions.ext_hand_tracking = available.ext_hand_tracking;
+    extensions.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
     extensions.ext_hand_interaction = available.ext_hand_interaction;
     extensions.khr_convert_timespec_time = available.khr_convert_timespec_time;
     let instance = entry.create_instance(
@@ -540,6 +541,7 @@ fn render_session(
         *desktop = Some(new_desktop);
     }
     if let Some(d) = desktop.as_mut() {
+        d.attach_trusted_controller_seat();
         d.set_dmabuf_feedback(renderer.dmabufs.discover_dmabuf()?);
         if let Some(mut buffers) = suspended.take() {
             d.requeue_dmabufs(buffers.take_frames());
@@ -569,7 +571,8 @@ fn render_session(
         d.set_xr_focus(false);
     }
     let released = if matches!(result, Ok(true)) {
-        renderer.dmabufs
+        renderer
+            .dmabufs
             .suspend_dmabufs()
             .map(|buffers| *suspended = buffers)
     } else {
@@ -735,7 +738,10 @@ fn frame_loop(
             d.tick()?;
             renderer.dmabufs.poll_dmabuf()?;
             for (id, image) in d.take_dmabuf_imports() {
-                let imported = renderer.dmabufs.test_dmabuf(&image).map_err(|e| format!("{e:#}"));
+                let imported = renderer
+                    .dmabufs
+                    .test_dmabuf(&image)
+                    .map_err(|e| format!("{e:#}"));
                 d.dmabuf_import_result(&id, imported)?;
             }
             for (id, frame) in d.take_dmabuf_updates() {
@@ -920,6 +926,23 @@ fn frame_loop(
                 optical_hands = i.optical_hands();
             }
         }
+        if let Some(d) = desktop.as_mut() {
+            d.observe_cognitive_wrists(hand_joints.each_ref().map(|hand| {
+                let joints = hand.as_ref()?;
+                let wrist = &joints[xr::HandJoint::WRIST];
+                wrist
+                    .location_flags
+                    .contains(
+                        xr::SpaceLocationFlags::POSITION_VALID
+                            | xr::SpaceLocationFlags::POSITION_TRACKED,
+                    )
+                    .then_some([
+                        wrist.pose.position.x,
+                        wrist.pose.position.y,
+                        wrist.pose.position.z,
+                    ])
+            }));
+        }
         renderer.optical_hands = optical_hands;
         renderer.update_hands(std::array::from_fn(|hand| {
             optical_hands[hand].then(|| hand_joints[hand]).flatten()
@@ -1068,6 +1091,9 @@ fn frame_loop(
             deictic_target,
             state.predicted_display_time.as_nanos(),
         );
+        if let Some(d) = desktop.as_mut() {
+            d.observe_cognitive_avatar(companion);
+        }
         let result = renderer.enqueue_stereo(&indices, &views, capture.is_some());
         times[6] = timeline::now();
         let releases: Vec<_> = renderer

@@ -193,12 +193,7 @@ impl CompanionDraw {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             d.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle], &[0]);
         }
-        let alpha = match presence.model {
-            Model::Crystal => 0.86,
-            Model::Dot => 0.62,
-            Model::Capsule => 0.72,
-            _ => 1.0,
-        };
+        let alpha = mesh::opacity(presence.model);
         self.record_mesh(
             cmd,
             eye,

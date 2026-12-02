@@ -1,5 +1,8 @@
 use super::native::{Display, Pose};
-use crate::{AetherPreset, AetherUniformBlock, DirectRenderer, Eye, Panorama, Surface, Texture};
+use crate::{
+    AetherPreset, AetherUniformBlock, DirectRenderer, Eye, Panorama, Surface, SurfaceEffect,
+    Texture,
+};
 use ag_xrui_schema::theme::{PackagedSkyField, compile_installed_theme};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -32,6 +35,7 @@ pub struct Backend {
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
     renderer: DirectRenderer,
+    last_companion: Option<xr_agent_avatar::Presentation>,
     pub streams: DmabufStream,
     tiles: PanelImages,
     sampled: [Vec<SampledDmabuf>; 2],
@@ -147,6 +151,7 @@ impl Backend {
             gpu,
             profile,
             renderer,
+            last_companion: None,
             streams,
             tiles,
             sampled: Default::default(),
@@ -163,6 +168,9 @@ impl Backend {
         self.display.drain()?;
         self.streams.release_dmabufs()?;
         self.streams.drain()
+    }
+    pub fn last_companion(&self) -> Option<xr_agent_avatar::Presentation> {
+        self.last_companion
     }
     pub fn load_panorama(&mut self, sky: Sky, manifest: &std::path::Path) -> Result<()> {
         let slot = panorama_slot(sky).context("only virtual skies can own a panorama")?;
@@ -266,6 +274,8 @@ impl Backend {
         geometry: &[Geometry],
         now: Instant,
         slot: usize,
+        target: Option<&str>,
+        frame_time_ns: i64,
     ) -> Result<Vec<Surface>> {
         let mut islands = BTreeMap::new();
         let bare_glass = |g: &Geometry| {
@@ -331,6 +341,7 @@ impl Backend {
                 frame: g.frame,
                 corner_radius_px: g.radius,
                 glass_edge: g.border > 0.,
+                effect: SurfaceEffect::deixis(&g.id, target, frame_time_ns),
                 tint: if view.is_some() { [1.; 4] } else { g.tint },
                 texture: view.map(|view| Texture {
                     view,
@@ -389,7 +400,8 @@ impl Backend {
                 .update(f.cmd, slot, panels, |id| tile_ids.contains(id))?;
         }
         let now = Instant::now();
-        let surfaces = self.surfaces(scene.surfaces, now, slot)?;
+        let target = scene.companion.and_then(CompanionScene::deictic_target);
+        let mut surfaces = self.surfaces(scene.surfaces, now, slot, target, f.predicted_ns)?;
         if self.next != next_theme {
             self.previous = self
                 .previous
@@ -499,12 +511,16 @@ impl Backend {
                 f.id, projections.count
             );
         }
-        let stats = if let Some(poses) = poses {
+        let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
+            let companion = self
+                .renderer
+                .append_companion(scene.companion, &eyes, &mut surfaces);
             let centre =
                 std::array::from_fn(|i| (poses[0].position[i] + poses[1].position[i]) * 0.5);
             self.last_head = Some((centre, poses[0].rotation));
-            self.renderer
+            let stats = self
+                .renderer
                 .record(
                     f.cmd,
                     slot,
@@ -517,14 +533,16 @@ impl Backend {
                     extent,
                     begin,
                 )
-                .context("record direct optical mesh")?
+                .context("record direct optical mesh")?;
+            (stats, companion)
         } else {
             begin(false);
             self.last_head = None;
-            crate::VisibilityStats::default()
+            (crate::VisibilityStats::default(), None)
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
         self.display.present()?;
+        self.last_companion = companion;
         self.frames += 1;
         eprintln!(
             "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={}",

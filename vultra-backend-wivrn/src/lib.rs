@@ -15,7 +15,9 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     rc::Rc,
 };
-use vultra_backend_direct::{AetherPreset, DirectRenderer, Eye, Panorama, Surface, Texture};
+use vultra_backend_direct::{
+    AetherPreset, DirectRenderer, Eye, Panorama, Surface, SurfaceEffect, Texture,
+};
 use vultra_compositor::renderer::{
     AlphaView, DmabufStream, PanelImages, PanoramaTexture, SampledDmabuf,
 };
@@ -284,6 +286,7 @@ pub struct Backend<E: Encoder> {
     panorama: Option<PanoramaTexture>,
     streams: DmabufStream,
     renderer: DirectRenderer,
+    last_companion: Option<xr_agent_avatar::Presentation>,
     output: Output,
     encoder: E,
     profile: DeviceCapabilityProfile,
@@ -337,6 +340,7 @@ impl<E: Encoder> Backend<E> {
             queue,
             output,
             renderer,
+            last_companion: None,
             encoder,
             profile,
             views,
@@ -357,6 +361,9 @@ impl<E: Encoder> Backend<E> {
     pub fn set_views(&mut self, views: [View; 2]) {
         self.views = views;
     }
+    pub fn last_companion(&self) -> Option<xr_agent_avatar::Presentation> {
+        self.last_companion
+    }
 
     pub fn finish(&mut self) -> Result<()> {
         self.queue.retire()?;
@@ -370,7 +377,10 @@ impl<E: Encoder> Backend<E> {
         self.streams.drain()
     }
 
-    fn scene_surfaces(&mut self, scene: &Scene) -> Result<Vec<Surface>> {
+    fn scene_surfaces(&mut self, scene: &Scene, frame_time_ns: i64) -> Result<Vec<Surface>> {
+        let target = scene
+            .companion
+            .and_then(hyperspace_scene::backend::CompanionScene::deictic_target);
         let mut surfaces = Vec::new();
         for item in scene.surfaces {
             let (view, coverage) = match &item.source {
@@ -404,6 +414,7 @@ impl<E: Encoder> Backend<E> {
                 island: None,
                 coverage,
                 glass_edge: item.border > 0.,
+                effect: SurfaceEffect::deixis(&item.id, target, frame_time_ns),
                 tint: if view.is_some() { [1.; 4] } else { item.tint },
                 texture: view.map(|view| Texture {
                     view,
@@ -462,7 +473,7 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
                     .any(|item| item.source == SurfaceSource::PanelRaster && item.id == id)
             })?;
         }
-        let surfaces = self.scene_surfaces(scene)?;
+        let mut surfaces = self.scene_surfaces(scene, vultra_compositor::timeline::now())?;
         let mut theme = match scene.theme {
             Sky::Clear | Sky::Lingtou | Sky::Qingkong => AetherPreset::Qingkong,
             Sky::Liuxia => AetherPreset::Liuxia,
@@ -495,6 +506,9 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
                 index_count: 4,
             }
         });
+        let companion = self
+            .renderer
+            .append_companion(scene.companion, &eyes, &mut surfaces);
         let d = &self.queue.gpu.device;
         let clears = [vk::ClearValue {
             color: vk::ClearColorValue { float32: [0.; 4] },
@@ -530,6 +544,7 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
             acquire,
         })?;
         self.image_state = ImageState::Released(release);
+        self.last_companion = companion;
         Ok(())
     }
 }

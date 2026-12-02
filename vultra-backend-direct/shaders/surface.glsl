@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 struct Shape {
-    vec4 center_radius, right_width, down_height, pixels, material, tint;
+    vec4 center_radius, right_width, down_height, pixels, material, tint, effect;
 };
 struct Hit {
     float t;
@@ -8,8 +8,12 @@ struct Hit {
     vec3 normal;
     vec3 across;
     float edge;
+    float optical_material;
 };
 
+#ifdef COMPANION_FRAGMENT
+bool hit_companion(Shape shape, vec3 origin, vec3 direction, out Hit hit);
+#endif
 bool cylinder_root(vec2 o, vec2 d, float t, float arc, out vec2 circle, out float angle) {
     circle = o + t * d;
     if (t <= 0.0 || circle.y > 0.0) return false;
@@ -19,6 +23,9 @@ bool cylinder_root(vec2 o, vec2 d, float t, float arc, out vec2 circle, out floa
 
 // Frame midpoint is local z=-r in the shared L1 cylinder convention.
 bool intersect_shape(Shape s, vec3 origin, vec3 dir, out Hit hit) {
+#ifdef COMPANION_FRAGMENT
+    if(s.effect.x>0.) return hit_companion(s,origin,dir,hit);
+#endif
     vec3 right = s.right_width.xyz, down = s.down_height.xyz;
     vec3 normal = cross(down, right);
     vec3 rel = origin - s.center_radius.xyz;

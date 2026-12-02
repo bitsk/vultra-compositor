@@ -12,6 +12,7 @@ vultra-backend-direct = { path = "../vultra-backend-direct" }
 vultra-compositor = { path = "../vultra-compositor" }
 vultra-gpu = { path = "../vultra-gpu" }
 xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
+xr-agent-avatar = { path = "../../xr-agent-avatar" }
 
 [dev-dependencies]
 libc = "0.2"

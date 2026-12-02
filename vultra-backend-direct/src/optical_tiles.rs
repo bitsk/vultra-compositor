@@ -118,6 +118,37 @@ fn projected(eye: &Eye, f: Frame) -> Projection {
     }
 }
 
+fn projected_volume(eye: &Eye, frame: Frame, radius: Option<f32>) -> Projection {
+    let Some(radius) = radius else {
+        return projected(eye, frame);
+    };
+    // Eye-aligned cube encloses the complete rotated mesh. Project all corners
+    // so the shape scissor never loses a chromatically warped silhouette.
+    let [x, y, z] = eye_space(eye, sub(frame.position, eye.origin));
+    let depth = [-z - radius, -z + radius];
+    let mut uv = Bounds::empty();
+    if depth[1] > 0. && depth[0] <= 0. {
+        uv = Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        };
+    } else if depth[0] > 0. {
+        let [l, r, u, d] = eye.fov;
+        for distance in depth {
+            for x in [x - radius, x + radius] {
+                for y in [y - radius, y + radius] {
+                    uv.point([(x / distance - l) / (r - l), (y / distance - u) / (d - u)]);
+                }
+            }
+        }
+    }
+    Projection {
+        uv,
+        depth,
+        plane: None,
+    }
+}
+
 /// Signed support of the finite arc (or rectangle) along a world-space axis.
 fn support(f: Frame, origin: [f32; 3], axis: [f32; 3]) -> [f32; 2] {
     let mid = dot(sub(f.position, origin), axis);
@@ -223,6 +254,9 @@ fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Su
     }
     if b.depth[1] + eps < a.depth[0] {
         return Overlap::Ordered { a_nearer: false };
+    }
+    if sa.volume_radius().is_some() || sb.volume_radius().is_some() {
+        return Overlap::Crossing;
     }
     let (Some((pa, na)), Some((pb, nb))) = (a.plane, b.plane) else {
         let fa = sa.bounds_frame();
@@ -580,9 +614,18 @@ impl OpticalGrid {
     /// Conservative panel scissor and the shorter of its enclosing optical
     /// quadtree strip and contiguous native strip (including chromatic edges).
     pub fn surface_mesh(&self, eye: &Eye, frame: Frame) -> Option<(vk::Rect2D, u32, u32)> {
+        self.surface_mesh_with_volume(eye, frame, None)
+    }
+
+    pub(crate) fn surface_mesh_with_volume(
+        &self,
+        eye: &Eye,
+        frame: Frame,
+        radius: Option<f32>,
+    ) -> Option<(vk::Rect2D, u32, u32)> {
         const LEVEL: usize = CELLS.ilog2() as usize;
         const SIDE: usize = CELLS;
-        let bounds = projected(eye, frame).uv;
+        let bounds = projected_volume(eye, frame, radius).uv;
         let mut lo = [SIDE; 2];
         let mut hi = [0; 2];
         let mut span = (u32::MAX, 0);
@@ -742,7 +785,12 @@ impl OpticalGrid {
     ) -> Result<Vec<OpticalRegion>> {
         let candidates: Vec<_> = surfaces
             .iter()
-            .map(|s| (projected(eye, s.bounds_frame()), *s))
+            .map(|s| {
+                (
+                    projected_volume(eye, s.bounds_frame(), s.volume_radius()),
+                    *s,
+                )
+            })
             .collect();
         let root = self.levels[0][0];
         let visible: Vec<_> = candidates
@@ -895,6 +943,7 @@ mod order_tests {
             island: None,
             corner_radius_px: 0.,
             glass_edge: true,
+            effect: Default::default(),
             tint: [1.; 4],
         }
     }
