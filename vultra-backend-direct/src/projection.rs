@@ -56,6 +56,7 @@ impl ProjectedEye {
     }
 }
 
+#[derive(Clone,Copy)]
 pub(crate) struct ProjectionFrame {
     pub(crate) projections: [[ProjectedEye; MAX_PROJECTIONS]; 2],
     pub(crate) views: [[(vk::ImageView, vk::ImageView); MAX_PROJECTIONS]; 2],

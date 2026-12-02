@@ -32,12 +32,27 @@ impl Drop for Sampler {
     }
 }
 
+// All render inputs and both eyes refer to one fixed scene epoch. The producer
+// retains its tile and DMA-BUF leases until every band has been submitted.
+struct SceneJob {
+    source: Source,
+    eyes: [Eye; 2],
+    surfaces: Vec<Surface>,
+    theme: AetherUniformBlock,
+    panorama: Option<Panorama>,
+    projections: Option<crate::projection::ProjectionFrame>,
+    camera: Option<crate::qsp1::StereoCamera>,
+    band: u32,
+    count: u32,
+}
+
 pub struct Backend {
     display: Rc<Display>,
     atw: Option<Atw>,
+    job: Option<SceneJob>,
+    capture: Option<crate::atw_capture::Capture>,
     focus_id: Option<String>,
     scene_ready: bool,
-    last_full_ns: i64,
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
     renderer: DirectRenderer,
@@ -148,10 +163,15 @@ impl Backend {
             .transpose()?;
         let atw = display.atw.then(|| Atw::new(&gpu, &display)).transpose()?;
         Ok(Self {
+            capture: if atw.is_some() {
+                crate::atw_capture::Capture::configured()?
+            } else {
+                None
+            },
             atw,
+            job: None,
             focus_id: None,
             scene_ready: true,
-            last_full_ns: 0,
             camera,
             panoramas: [panorama, None, None],
             packaged_materials: [None; 3],
@@ -176,6 +196,9 @@ impl Backend {
             frames: 0,
         })
     }
+    pub fn scene_locked(&self) -> bool {
+        self.job.is_some()
+    }
     pub fn prepare_scan(&mut self, focus: Option<&str>, scene_ready: bool) {
         self.focus_id = focus.map(str::to_owned);
         self.scene_ready = scene_ready;
@@ -183,6 +206,10 @@ impl Backend {
     pub fn finish(&mut self) -> Result<()> {
         self.display.hold_inputs(false);
         self.display.drain()?;
+        if let Some(c) = &mut self.capture {
+            c.retire(0)?;
+            c.retire(1)?;
+        }
         self.streams.release_dmabufs()?;
         self.streams.drain()
     }
@@ -403,6 +430,9 @@ impl Backend {
         let f = self.display.begin()?;
         let slot = f.slot as usize;
         self.renderer.retire(slot)?;
+        if let Some(c) = &mut self.capture {
+            c.retire(slot)?;
+        }
         if let Some(atw) = &mut self.atw {
             atw.upload_optics(f.cmd);
         }
@@ -461,7 +491,9 @@ impl Backend {
             })
         });
         let camera_selected = scene.theme == Sky::Lingtou;
-        let camera = if let Some(source) = &self.camera {
+        let camera = if let Some(job) = &self.job {
+            job.camera
+        } else if let Some(source) = &self.camera {
             source.set_visible(camera_selected);
             if camera_selected {
                 source.prepare(f.cmd, f.slot)?
@@ -488,7 +520,11 @@ impl Backend {
         let device = &self.gpu.device;
         let extent = self.display.info.extent;
         let depth_pass = self.display.info.render_pass;
-        let begin = |overwrite| {
+        let panel = vk::Rect2D {
+            offset: Default::default(),
+            extent,
+        };
+        let begin_area = |overwrite, area| {
             let (render_pass, fb, values): (_, _, &[vk::ClearValue]) = if overwrite {
                 (overwrite_pass, overwrite_fb, &[])
             } else {
@@ -497,13 +533,11 @@ impl Backend {
             let info = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
                 .framebuffer(fb)
-                .render_area(vk::Rect2D {
-                    offset: Default::default(),
-                    extent,
-                })
+                .render_area(area)
                 .clear_values(values);
             unsafe { device.cmd_begin_render_pass(f.cmd, &info, vk::SubpassContents::INLINE) };
         };
+        let begin = |overwrite| begin_area(overwrite, panel);
         let (flags, poses) = self.display.latch()?;
         let latch_ns = timeline::now();
         // The acquisition path checked freshness at decode. The scanout target
@@ -559,6 +593,8 @@ impl Backend {
         self.renderer.atw_focus = focus.and_then(|s| Some((s.frame, s.texture?.view)));
         let mut fresh = None;
         let mut warped = None;
+        let mut band_report = None;
+        let mut core_pixels = [0; 2];
         let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
             let companion = self
@@ -567,25 +603,108 @@ impl Backend {
             let centre =
                 std::array::from_fn(|i| (poses[0].position[i] + poses[1].position[i]) * 0.5);
             self.last_head = Some((centre, poses[0].rotation));
+            let physical = scan.as_ref().map_or(f.period_ns, |s| s.physical_period_ns);
+            let full_cost = self.atw.as_ref().map_or(0, |a| a.last_scene_gpu_ns as i64);
             let reuse = mature.filter(|(old, _)| {
-                let age = f.predicted_ns - self.last_full_ns;
                 old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
-                    && (!self.scene_ready
-                        || (self.atw.as_ref().unwrap().last_scene_gpu_ns as i64
-                            > f.period_ns * 3 / 4
-                            && age < f.period_ns * 5))
+                    && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
+                    && (self.job.is_some() || !self.scene_ready || full_cost > physical * 3 / 4)
             });
+            let capturing = reuse.is_none()
+                || (self.job.is_none() && self.scene_ready && full_cost > physical * 3 / 4);
+            let clear = if self.atw.is_some() && capturing {
+                self.renderer
+                    .focus_core(&eyes, focus.as_ref(), &surfaces, projections.is_some())
+            } else {
+                [None; 2]
+            };
+            let source = Source {
+                clear,
+                presentation: companion,
+                sensor_ns: scan.as_ref().map_or(0, |s| s.sensor_sample_ns),
+                packets: scan.as_ref().map_or(0, |s| s.tracker_packets),
+                frame: f.id,
+                predicted: f.predicted_ns,
+                read: latch_ns,
+                poses,
+                focus: focus.map(|s| s.frame),
+                focus_key,
+                camera_until: camera.as_ref().map_or(0, |c| {
+                    *c.received_ns.iter().min().unwrap() as i64 + 150_000_000
+                }),
+            };
             let stats = if let Some((old, view)) = reuse {
+                if self.job.is_none() && self.scene_ready && full_cost > physical * 3 / 4 {
+                    let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
+                        .clamp(4, 24) as u32;
+                    self.atw.as_mut().unwrap().reserve(old.frame);
+                    self.job = Some(SceneJob {
+                        source,
+                        eyes,
+                        surfaces: surfaces.clone(),
+                        theme,
+                        panorama,
+                        projections,
+                        camera,
+                        band: 0,
+                        count,
+                    });
+                    self.display.hold_inputs(true);
+                }
+                if let Some(job) = &mut self.job {
+                    let y = extent.height * job.band / job.count;
+                    let end = extent.height * (job.band + 1) / job.count;
+                    let region = vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: y as i32 },
+                        extent: vk::Extent2D {
+                            width: extent.width,
+                            height: end - y,
+                        },
+                    };
+                    self.renderer.producer_clip = Some(region);
+                    self.renderer.record(
+                        f.cmd,
+                        slot,
+                        &job.eyes,
+                        &job.surfaces,
+                        &job.theme,
+                        job.panorama,
+                        job.projections.as_ref(),
+                        job.camera.as_ref(),
+                        extent,
+                        |overwrite| begin_area(overwrite, region),
+                    )?;
+                    unsafe {
+                        device.cmd_end_render_pass(f.cmd);
+                    }
+                    self.renderer.producer_clip = None;
+                    job.band += 1;
+                    let complete = job.band == job.count;
+                    self.atw.as_mut().unwrap().copy(
+                        f.cmd,
+                        scan.as_ref().unwrap().image,
+                        job.source,
+                        f.id,
+                        region,
+                        complete,
+                    );
+                    band_report = Some((job.source.frame, job.band, job.count));
+                    if complete {
+                        self.job = None;
+                        self.display.hold_inputs(false);
+                    }
+                }
                 begin(true);
                 let atw = self.atw.as_ref().unwrap();
-                self.renderer.warp(
+                core_pixels = self.renderer.warp(
                     f.cmd,
                     slot,
                     &eyes,
                     old,
                     atw.texture(view),
                     atw.optics(),
+                    atw.slope,
                     focus.as_ref(),
                     self.atw.as_ref().unwrap().grid,
                     extent,
@@ -597,15 +716,9 @@ impl Backend {
                     ..Default::default()
                 }
             } else {
-                self.last_full_ns = f.predicted_ns;
-                fresh = Some(Source {
-                    frame: f.id,
-                    predicted: f.predicted_ns,
-                    read: latch_ns,
-                    poses,
-                    focus: focus.map(|s| s.frame),
-                    focus_key,
-                });
+                self.job = None;
+                self.display.hold_inputs(false);
+                fresh = Some(source);
                 self.renderer
                     .record(
                         f.cmd,
@@ -623,6 +736,8 @@ impl Backend {
             };
             (stats, companion)
         } else {
+            self.job = None;
+            self.display.hold_inputs(false);
             begin(false);
             self.last_head = None;
             (crate::VisibilityStats::default(), None)
@@ -630,11 +745,34 @@ impl Backend {
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
         if let (Some(atw), Some(scan)) = (&mut self.atw, &scan) {
             if let Some(src) = fresh {
-                atw.copy(f.cmd, scan.image, src);
+                atw.copy(f.cmd, scan.image, src, f.id, panel, true);
+            }
+            if let Some((source, band, count)) = band_report {
+                eprintln!(
+                    "DIRECT_ATW_BAND scan={} source={} band={} total={} published={}",
+                    f.id,
+                    source,
+                    band,
+                    count,
+                    u8::from(band == count)
+                );
             }
             let src = warped.or(fresh);
+            if let (Some(c), Some(src), Some(poses)) = (&mut self.capture, src, poses) {
+                c.record(
+                    &self.gpu,
+                    &self.display,
+                    &f,
+                    scan,
+                    src,
+                    poses,
+                    latch_ns,
+                    if warped.is_some() { "warp" } else { "scene" },
+                    self.renderer.atw_focus.is_some(),
+                )?;
+            }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} focus_original={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -657,16 +795,28 @@ impl Backend {
                 scan.counter,
                 scan.sensor_sample_ns,
                 scan.tracker_packets,
-                u8::from(self.renderer.atw_focus.is_some())
+                src.map_or(0, |s| s.sensor_ns),
+                src.map_or(0, |s| s.packets),
+                src.zip(poses).map_or(0., |(s, p)| {
+                    let q = crate::atw::relative(s.poses[0].rotation, p[0].rotation);
+                    (2. * q[..3]
+                        .iter()
+                        .map(|n| n * n)
+                        .sum::<f32>()
+                        .sqrt()
+                        .atan2(q[3].abs()))
+                    .to_degrees()
+                }),
+                u8::from(self.renderer.atw_focus.is_some()),
+                core_pixels[0],
+                core_pixels[1]
             );
         }
         self.display.present()?;
-        if warped.is_none() {
-            self.last_companion = companion;
-        }
+        self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={}",
+            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
             f.image_index,
             f.predicted_ns,
@@ -697,7 +847,19 @@ impl Backend {
             stats.surface_pixels[0],
             stats.surface_pixels[1],
             stats.sky_pixels[0],
-            stats.sky_pixels[1]
+            stats.sky_pixels[1],
+            self.last_companion.map_or("none", |p| match p.model {
+                xr_agent_avatar::Model::Crystal => "crystal",
+                xr_agent_avatar::Model::Bird => "bird",
+                xr_agent_avatar::Model::Porcelain => "porcelain",
+                xr_agent_avatar::Model::Dot => "light",
+                xr_agent_avatar::Model::Capsule => "capsule",
+                xr_agent_avatar::Model::Halo => "halo",
+            }),
+            u8::from(
+                self.last_companion
+                    .is_some_and(|p| p.halo_progress.is_some())
+            ),
         );
         Ok(())
     }

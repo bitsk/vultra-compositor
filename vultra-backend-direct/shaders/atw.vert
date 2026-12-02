@@ -9,8 +9,12 @@ layout(set=0,binding=0,std140) uniform Warp {
     ivec4 grid;
 } warp;
 layout(location=0) out vec2 history_uv[3];
+#ifdef FOCUS_OVERLAY
 layout(location=3) out vec3 focus_uv[3];
 layout(location=6) out vec2 lens_uv[3];
+#else
+layout(location=3) out vec3 coverage;
+#endif
 vec3 rotate_ray(vec4 q,vec3 v) { return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
 vec2 inverse_mesh(int channel,vec2 uv) {
     float width=float(textureSize(inverse_optics,0).x);
@@ -23,17 +27,30 @@ void main() {
     vec2 optical_uv[3]=vec2[3](position_red.zw,green_blue.xy,green_blue.zw);
     for(int c=0;c<3;c++) {
         vec2 uv=optical_uv[c];
+#ifdef FOCUS_OVERLAY
         lens_uv[c]=uv;
+#endif
         vec3 ray=vec3(mix(warp.fov.xz,warp.fov.yw,uv),-1.);
+#ifndef FOCUS_ONLY
         vec3 old=rotate_ray(warp.delta,ray);
         vec2 target=(old.xy/max(-old.z,1.e-6)-warp.fov.xz)/(warp.fov.yw-warp.fov.xz);
         // Unity rotation maps to the exact original scanout pixel.
         history_uv[c]=old.z>=0. ? vec2(-3.) :
             .5*(clip+1.) + inverse_mesh(c,target) - inverse_mesh(c,uv);
+#endif
+#ifndef FOCUS_OVERLAY
+        vec2 old_uv=history_uv[c];
+        vec2 edges=min(min(uv,1.-uv),min(old_uv,1.-old_uv));
+        coverage[c]=min(edges.x,edges.y);
+        // Interpolate displacement only. Clamping a vertex to half a texel
+        // would shift all fragments of its adjacent optical cells.
+        history_uv[c]=(old_uv-.5*(clip+1.))*warp.eye_rect.zw;
+#else
         vec3 world=rotate_ray(warp.rotation,ray);
         vec3 normal=cross(warp.focus_down.xyz,warp.focus_right.xyz);
         float den=dot(world,normal),dist=-dot(warp.focus_offset.xyz,normal);
         vec2 base=.5+vec2(dot(warp.focus_offset.xyz,warp.focus_right.xyz),dot(warp.focus_offset.xyz,warp.focus_down.xyz));
         focus_uv[c]=sign(dist)*vec3(base*den+dist*vec2(dot(world,warp.focus_right.xyz),dot(world,warp.focus_down.xyz)),den);
+#endif
     }
 }

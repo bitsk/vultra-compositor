@@ -5,6 +5,7 @@
 use super::*;
 use hyperspace_scene::{Geometry, Panel, PanelPixels, backend::CompanionScene, spatial::Frame};
 use std::{
+    collections::BTreeMap,
     rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
@@ -21,7 +22,7 @@ struct Pixels {
     id: String,
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
     damage: Option<Vec<[u32; 4]>>,
 }
 struct Snapshot {
@@ -67,6 +68,7 @@ fn produce(
     let mut physical = physical_select::Seat::default();
     let mut last = Instant::now();
     let mut geometry = Vec::new();
+    let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
     for fb in requests {
         let now = Instant::now();
         let dt = (now - last).as_secs_f32();
@@ -121,16 +123,26 @@ fn produce(
         // A producer-managed SHM tile uses Rc<RefCell<_>> and can change at
         // the next commit. Snapshot it before handing the pixels to Vulkan.
         let pixels = changed.map(|_| {
-            d.prepared_panels()
+            let mut live = BTreeMap::new();
+            let panels = d
+                .prepared_panels()
                 .iter()
-                .map(|p| Pixels {
-                    id: p.id.clone(),
-                    width: p.width,
-                    height: p.height,
-                    bytes: p.bgra.read().to_vec(),
-                    damage: p.damage.clone(),
+                .map(|p| {
+                    let same = previous_pixels
+                        .get(&p.id)
+                        .is_some_and(|old| Arc::ptr_eq(old, &p.bgra));
+                    live.insert(p.id.clone(), p.bgra.clone());
+                    Pixels {
+                        id: p.id.clone(),
+                        width: p.width,
+                        height: p.height,
+                        bytes: (!same).then(|| p.bgra.read().to_vec()),
+                        damage: p.damage.clone(),
+                    }
                 })
-                .collect()
+                .collect();
+            previous_pixels = live;
+            panels
         });
         let companion = d.companion_scene();
         let target = companion.and_then(|c| c.target.map(|(frame, id)| (frame, id.to_owned())));
@@ -187,7 +199,6 @@ pub(super) fn run(
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        set_scheduler(o.fifo)?;
         let tick = |backend: &Backend, imports| Feedback {
             head: backend.last_head,
             avatar: backend.last_companion(),
@@ -201,6 +212,8 @@ pub(super) fn run(
             }),
         };
         let result = (|| -> Result<()> {
+            set_scheduler(o.fifo)?;
+            let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
             requests.send(tick(&backend, Vec::new()))?;
             let mut scene = replies.recv()?;
             let mut ready = true;
@@ -223,17 +236,32 @@ pub(super) fn run(
                 if ready {
                     requests.send(tick(&backend, acks))?;
                 }
-                let panels = scene.pixels.take().map(|ps| {
-                    ps.into_iter()
-                        .map(|p| Panel {
-                            id: p.id,
-                            width: p.width,
-                            height: p.height,
-                            bgra: Arc::new(PanelPixels::Owned(p.bytes)),
-                            damage: p.damage,
-                        })
-                        .collect::<Vec<_>>()
-                });
+                let panels = scene
+                    .pixels
+                    .take()
+                    .map(|ps| -> Result<Vec<Panel>> {
+                        let mut live = BTreeMap::new();
+                        let mut panels = Vec::with_capacity(ps.len());
+                        for p in ps {
+                            let pixels = match p.bytes {
+                                Some(bytes) => Arc::new(PanelPixels::Owned(bytes)),
+                                None => previous_pixels
+                                    .remove(&p.id)
+                                    .context("missing unchanged panel on the scan thread")?,
+                            };
+                            live.insert(p.id.clone(), pixels.clone());
+                            panels.push(Panel {
+                                id: p.id,
+                                width: p.width,
+                                height: p.height,
+                                bgra: pixels,
+                                damage: p.damage,
+                            });
+                        }
+                        previous_pixels = live;
+                        Ok(panels)
+                    })
+                    .transpose()?;
                 let input = Scene {
                     surfaces: &scene.geometry,
                     updated_panels: panels.as_deref(),
@@ -250,6 +278,10 @@ pub(super) fn run(
                     backend.present_with_aether(&input, block)?;
                 } else {
                     backend.present(&input)?;
+                }
+                if backend.scene_locked() {
+                    ready = false;
+                    continue;
                 }
                 ready = match replies.try_recv() {
                     Ok(new) => {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Records the desktop directly into its owner's active sRGB scanout render pass.
 mod atw;
+mod atw_capture;
 mod atw_optics;
 mod backend;
 mod companion;
@@ -68,7 +69,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 23]; 2],
+    pipelines: [[vk::Pipeline; 25]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -101,7 +102,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 23]; 2],
+            pipelines: [[vk::Pipeline::null(); 25]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -322,14 +323,16 @@ impl Graphics {
             ]);
         }
         if atw {
-            variants.push((21, shader!("atw-mesh.spv"), shader!("atw-colour.spv")));
+            variants.push((21, shader!("atw-mesh.spv"), shader!("atw-background.spv")));
+            variants.push((23, shader!("atw-focus-mesh.spv"), shader!("atw-colour.spv")));
+            variants.push((24, shader!("atw-focus-only.spv"), shader!("atw-focus-colour.spv")));
         }
         for (slot, vert, fragment) in variants {
             let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if slot != 16 && slot != 21 {
+            if slot != 16 && slot != 21 && slot != 23 && slot !=24 {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [
@@ -468,6 +471,9 @@ pub struct DirectRenderer {
     scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
     slots: Vec<Slot>,
+    warp_slots:Vec<Slot>,
+    producer_clip:Option<vk::Rect2D>,
+    atw_periphery: [(u32,u32);2],
     atw_focus: Option<(hyperspace_scene::spatial::Frame, vk::ImageView)>,
 }
 
@@ -559,6 +565,24 @@ impl DirectRenderer {
         } else {
             None
         };
+        let mut atw_periphery=[(0,0);2];
+        if atw {
+            anyhow::ensure!(panel_ranges.is_some(),"ATW requires a native rectangular mesh");
+            for (eye,(first,count,_)) in optics.iter().copied().enumerate() {
+                let native=&indices[first as usize..(first+count) as usize];
+                let base=native[0];let cols=native[2]-base;let rows=1+count/(2*cols+2);
+                let start=packed.len();
+                for top in (0..rows-1).step_by(4) {
+                    let bottom=(top+4).min(rows-1);
+                    packed.push(base+top*cols);
+                    for x in (0..cols-1).step_by(4).chain(std::iter::once(cols-1)) {
+                        packed.extend_from_slice(&[base+top*cols+x,base+bottom*cols+x]);
+                    }
+                    packed.push(base+bottom*cols+cols-1);
+                }
+                atw_periphery[eye]=(u32::try_from(start)?,u32::try_from(packed.len()-start)?);
+            }
+        }
         let make_buffer = |usage, data: &[u8]| -> Result<Buffer> {
             let b = Buffer::host(Rc::clone(&gpu), data.len() as u64, usage)?;
             b.write(data)?;
@@ -583,7 +607,11 @@ impl DirectRenderer {
         for _ in 0..SLOTS {
             slots.push(Slot::new(&graphics, 2)?);
         }
+        let warp_slots=if atw {
+            (0..SLOTS).map(|_|Slot::new(&graphics,2)).collect::<Result<Vec<_>>>()?
+        } else {Vec::new()};
         Ok(Self {
+            producer_clip:None,warp_slots,
             graphics,
             vertices,
             indices,
@@ -591,6 +619,7 @@ impl DirectRenderer {
             scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
+            atw_periphery,
             atw_focus: None,
             slots,
         })
@@ -625,6 +654,9 @@ impl DirectRenderer {
     pub(crate) fn retire(&mut self, slot: usize) -> Result<()> {
         // Sets from the old recording can retain handles in unvisited bindings
         // when a projection or DMA-BUF disappears from the next scene.
+        if let Some(w)=self.warp_slots.get(slot){
+            unsafe{w.gpu.device.reset_descriptor_pool(w.pool,vk::DescriptorPoolResetFlags::empty())?;}
+        }
         let slot = &self.slots[slot];
         unsafe {
             slot.gpu
@@ -1082,6 +1114,9 @@ impl DirectRenderer {
             // the panel clear. Only ordered groups can use constant layer depth.
             let m = draws.len();
             let emit = |d: &OpticalDraw, pipeline: usize, z: f32| unsafe {
+                let clip=if let Some(region)=self.producer_clip {
+                    let Some(hit)=intersect_scissor(d.scissor,region) else{return}; hit
+                } else { d.scissor };
                 device.cmd_set_viewport(
                     cmd,
                     0,
@@ -1108,7 +1143,7 @@ impl DirectRenderer {
                     &[d.offset],
                 );
                 device.cmd_push_constants(cmd, layout, stages, 64, bytes(&d.params));
-                device.cmd_set_scissor(cmd, 0, &[d.scissor]);
+                device.cmd_set_scissor(cmd, 0, &[clip]);
                 device.cmd_draw_indexed(cmd, d.count, 1, d.first, 0, 0);
             };
             let z = |i: usize| ((m - i) as f32 - 0.5) / (m + 1) as f32;

@@ -104,6 +104,10 @@ fn main() {
         ),
         ("atw.vert", "atw-mesh.spv", &[][..]),
         ("atw.frag", "atw-colour.spv", &[][..]),
+        ("atw_background.frag", "atw-background.spv", &[][..]),
+        ("atw_focus.frag", "atw-focus-colour.spv", &[][..]),
+        ("atw.vert", "atw-focus-only.spv", &["-DFOCUS_OVERLAY","-DFOCUS_ONLY"][..]),
+        ("atw.vert", "atw-focus-mesh.spv", &["-DFOCUS_OVERLAY"][..]),
         ("opaque_core.frag", "opaque-core.spv", &[][..]),
         (
             "mesh.vert",

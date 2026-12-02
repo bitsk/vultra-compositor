@@ -34,6 +34,7 @@ pub(crate) struct CameraEye {
     gains: [f32; 4],
 }
 
+#[derive(Clone,Copy)]
 pub(crate) struct StereoCamera {
     pub texture: Texture,
     pub eyes: [CameraEye; 2],

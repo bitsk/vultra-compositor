@@ -25,6 +25,8 @@ struct HistoryImage {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     source: Option<Source>,
+    ready_after: i64,
+    initialized: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Source {
@@ -34,6 +36,11 @@ pub(crate) struct Source {
     pub poses: [Pose; 2],
     pub focus: Option<Frame>,
     pub focus_key: u64,
+    pub presentation: Option<xr_agent_avatar::Presentation>,
+    pub sensor_ns: i64,
+    pub packets: u64,
+    pub camera_until: i64,
+    pub clear: [Option<vk::Rect2D>; 2],
 }
 impl HistoryImage {
     fn new(gpu: &Rc<Gpu>, extent: vk::Extent2D, format: vk::Format) -> Result<Self> {
@@ -43,6 +50,8 @@ impl HistoryImage {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             source: None,
+            ready_after: -1,
+            initialized: false,
         };
         let d = &gpu.device;
         unsafe {
@@ -102,8 +111,8 @@ pub(crate) struct Atw {
     staging: Buffer,
     uploaded: bool,
     sampler: vk::Sampler,
-    extent: vk::Extent2D,
     pub last_scene_gpu_ns: u64,
+    pub slope: f32,
 }
 impl Atw {
     pub fn new(gpu: &Rc<Gpu>, display: &Display) -> Result<Self> {
@@ -131,7 +140,7 @@ impl Atw {
             height: DIM as u32 * 6,
         };
         let lut = HistoryImage::new(gpu, lut_extent, vk::Format::R16G16_UNORM)?;
-        let table = inverse(vertices, indices, &display.info.eyes)?;
+        let (table, slope) = inverse(vertices, indices, &display.info.eyes)?;
         let packed = unsafe { bytes(&table) };
         let staging = Buffer::host(
             gpu.clone(),
@@ -158,8 +167,8 @@ impl Atw {
             images,
             next: 0,
             grid,
-            extent,
             last_scene_gpu_ns: 0,
+            slope,
         })
     }
     pub fn texture(&self, view: vk::ImageView) -> Texture {
@@ -249,11 +258,28 @@ impl Atw {
         }
         self.images
             .iter()
+            .filter(|i| i.ready_after <= status.completed_frame)
             .filter_map(|i| Some((i.source?, i.view)))
-            .filter(|(s, _)| s.frame <= status.completed_frame)
             .max_by_key(|(s, _)| s.frame)
     }
-    pub fn copy(&mut self, cmd: vk::CommandBuffer, panel: vk::Image, source: Source) {
+    pub fn reserve(&mut self, scanning: i64) {
+        // Never overwrite the only mature image currently being scanned.
+        if self.images[self.next]
+            .source
+            .is_some_and(|s| s.frame == scanning)
+        {
+            self.next = (self.next + 1) % self.images.len();
+        }
+    }
+    pub fn copy(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        panel: vk::Image,
+        source: Source,
+        frame: i64,
+        rect: vk::Rect2D,
+        complete: bool,
+    ) {
         let h = &mut self.images[self.next];
         let d = &h.gpu.device;
         let barrier = |image, old, new, src, dst| {
@@ -269,7 +295,7 @@ impl Atw {
         };
         use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
         unsafe {
-            let old = if h.source.is_some() {
+            let old = if h.initialized {
                 L::SHADER_READ_ONLY_OPTIMAL
             } else {
                 L::UNDEFINED
@@ -293,7 +319,7 @@ impl Atw {
                         h.image,
                         old,
                         L::TRANSFER_DST_OPTIMAL,
-                        if h.source.is_some() {
+                        if h.initialized {
                             A::SHADER_READ
                         } else {
                             A::empty()
@@ -308,9 +334,19 @@ impl Atw {
             let region = vk::ImageCopy::default()
                 .src_subresource(layer)
                 .dst_subresource(layer)
+                .src_offset(vk::Offset3D {
+                    x: rect.offset.x,
+                    y: rect.offset.y,
+                    z: 0,
+                })
+                .dst_offset(vk::Offset3D {
+                    x: rect.offset.x,
+                    y: rect.offset.y,
+                    z: 0,
+                })
                 .extent(vk::Extent3D {
-                    width: self.extent.width,
-                    height: self.extent.height,
+                    width: rect.extent.width,
+                    height: rect.extent.height,
                     depth: 1,
                 });
             d.cmd_copy_image(
@@ -346,8 +382,12 @@ impl Atw {
                 ],
             );
         }
-        h.source = Some(source);
-        self.next = (self.next + 1) % self.images.len();
+        h.initialized = true;
+        h.source = complete.then_some(source);
+        if complete {
+            h.ready_after = frame;
+            self.next = (self.next + 1) % self.images.len();
+        }
     }
 }
 impl Drop for Atw {
@@ -355,7 +395,12 @@ impl Drop for Atw {
         unsafe { self.lut.gpu.device.destroy_sampler(self.sampler, None) }
     }
 }
-fn relative(reference: [f32; 4], current: [f32; 4]) -> [f32; 4] {
+pub(crate) fn relative(reference: [f32; 4], current: [f32; 4]) -> [f32; 4] {
+    // Equal orientations have exactly zero displacement, including antipodal
+    // quaternion encodings. Preserve the actual scanout texel at unity.
+    if reference == current || reference == current.map(|n| -n) {
+        return [0., 0., 0., 1.];
+    }
     let [x, y, z, w] = reference;
     let [a, b, c, d] = current;
     [
@@ -379,6 +424,46 @@ struct WarpUniform {
     grid: [i32; 4],
 }
 impl DirectRenderer {
+    pub(crate) fn focus_core(
+        &self,
+        eyes: &[Eye; 2],
+        focus: Option<&Surface>,
+        surfaces: &[Surface],
+        projected: bool,
+    ) -> [Option<vk::Rect2D>; 2] {
+        std::array::from_fn(|i| {
+            let f = focus?;
+            if projected {
+                return None;
+            }
+            let eye = &eyes[i];
+            let grid = &self.grids[i];
+            let (bounds, _, _) = grid.surface_mesh(eye, f.frame)?;
+            let mut core = grid.solid_scissor(eye, f, bounds)?;
+            for other in surfaces {
+                if other.frame == f.frame
+                    && other.texture.map(|t| t.view) == f.texture.map(|t| t.view)
+                {
+                    continue;
+                }
+                if other.volume_radius().is_none()
+                    && crate::optical_tiles::before_surface(eye, f.frame, other.frame, 0.0001)
+                {
+                    continue;
+                }
+                let Some((occluder, _, _)) =
+                    grid.surface_mesh_with_volume(eye, other.bounds_frame(), other.volume_radius())
+                else {
+                    continue;
+                };
+                if let Some(hit) = crate::intersect_scissor(core, occluder) {
+                    core = crate::outside_window(core, hit, false)
+                        .max_by_key(|r| u64::from(r.extent.width) * u64::from(r.extent.height))?;
+                }
+            }
+            Some(core)
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn warp(
         &mut self,
@@ -388,11 +473,13 @@ impl DirectRenderer {
         source: Source,
         history: Texture,
         optics: Texture,
+        slope: f32,
         focus: Option<&Surface>,
         grid: [[i32; 3]; 2],
         extent: vk::Extent2D,
-    ) -> Result<()> {
-        let slot = &self.slots[slot];
+    ) -> Result<[u64; 2]> {
+        let mut core_pixels = [0; 2];
+        let slot = &self.warp_slots[slot];
         let d = &self.graphics.gpu.device;
         let layouts = [self.graphics.descriptors; 2];
         let sets = unsafe {
@@ -432,7 +519,7 @@ impl DirectRenderer {
                 right: [0.; 4],
                 down: [0.; 4],
                 offset: [0.; 4],
-                origin: [0.; 4],
+                origin: [0.5 / width, 0.5 / height, 0., 0.],
                 grid: [i as i32, grid[i][1], grid[i][2], i32::from(focus.is_some())],
             };
             if let Some(s) = focus {
@@ -478,8 +565,11 @@ impl DirectRenderer {
                 write(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&cache),
                 write(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&original),
             ];
-            let (first, count) =
-                self.panel_ranges.as_ref().expect("validated regular mesh")[i].full();
+            let (first, count) = if u.delta[..3].iter().map(|v| v * v).sum::<f32>() > 0.0019 {
+                self.panel_ranges.as_ref().expect("validated regular mesh")[i].full()
+            } else {
+                self.atw_periphery[i]
+            };
             unsafe {
                 d.update_descriptor_sets(&writes, &[]);
                 d.cmd_bind_descriptor_sets(
@@ -502,10 +592,64 @@ impl DirectRenderer {
                         max_depth: 1.,
                     }],
                 );
-                d.cmd_set_scissor(cmd, 0, &[rect]);
-                d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
+                let draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.graphics.pipelines[1][pipe],
+                    );
+                    d.cmd_set_scissor(cmd, 0, &[clip]);
+                    d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
+                };
+                let Some((clip, start, len)) =
+                    focus.and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
+                else {
+                    draw(21, rect, first, count);
+                    continue;
+                };
+                for outside in crate::outside_window(rect, clip, false) {
+                    draw(21, outside, first, count);
+                }
+                let fast = source.clear[i].and_then(|old| {
+                    let [l, r, t, b] = eye.fov;
+                    let xx = l.abs().max(r.abs());
+                    let yy = t.abs().max(b.abs());
+                    let angle = u.delta[..3].iter().map(|a| a * a).sum::<f32>().sqrt();
+                    let d = 2. * angle * (1. + xx * xx + yy * yy).sqrt();
+                    if d >= 1. {
+                        return None;
+                    }
+                    let shift = slope * d / (1. - d)
+                        * ((1. + xx) / (r - l).abs() + (1. + yy) / (b - t).abs());
+                    let mx = (shift * width).ceil() as u32 + 2;
+                    let my = (shift * height).ceil() as u32 + 2;
+                    if mx >= old.extent.width / 2 || my >= old.extent.height / 2 {
+                        return None;
+                    }
+                    let safe = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: old.offset.x + mx as i32,
+                            y: old.offset.y + my as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: old.extent.width - 2 * mx,
+                            height: old.extent.height - 2 * my,
+                        },
+                    };
+                    let current = self.grids[i].solid_scissor(eye, focus?, clip)?;
+                    crate::intersect_scissor(current, safe)
+                });
+                if let Some(core) = fast {
+                    core_pixels[i] = u64::from(core.extent.width) * u64::from(core.extent.height);
+                    for edge in crate::outside_window(clip, core, false) {
+                        draw(23, edge, start, len);
+                    }
+                    draw(24, core, start, len);
+                } else {
+                    draw(23, clip, start, len);
+                }
             }
         }
-        Ok(())
+        Ok(core_pixels)
     }
 }

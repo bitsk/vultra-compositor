@@ -9,16 +9,18 @@ pub(crate) fn inverse(
     vertices: &[[f32; 8]],
     indices: &[u32],
     optics: &[Optics; 2],
-) -> Result<Vec<[u16; 2]>> {
+) -> Result<(Vec<[u16; 2]>, f32)> {
     // A one-texel border includes the nearest outside-lens vertices in the
     // local derivative. Identity reprojection cancels the table quantization.
     let side = DIM as f32;
     let mut table = vec![[0u16; 2]; DIM * DIM * 6];
+    let mut max_slope = 0.;
     for (eye, o) in optics.iter().enumerate() {
         let strip = &indices[o.first_index as usize..(o.first_index + o.index_count) as usize];
         for c in 0..3 {
             let image = &mut table[(eye * 3 + c) * DIM * DIM..(eye * 3 + c + 1) * DIM * DIM];
             let mut count = 0;
+            let mut known = vec![false; DIM * DIM];
             for t in strip.windows(3) {
                 if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                     continue;
@@ -53,12 +55,47 @@ pub(crate) fn inverse(
                         image[y as usize * DIM + x as usize] =
                             [aa * p[0] + cc * p[1], bb * p[0] + dd * p[1]]
                                 .map(|n| ((n * 0.5 + 0.5).clamp(0., 1.) * 65535.).round() as u16);
+                        known[y as usize * DIM + x as usize] = true;
                         count += 1;
                     }
                 }
             }
             ensure!(count > 0, "empty inverse optical grid");
+            // Extend the calibrated boundary to the unsampled edge of the LUT.
+            // This avoids a discontinuity and gives a conservative global bound
+            // on the displacement of a bilinearly interpolated history lookup.
+            let mut queue: std::collections::VecDeque<_> = known
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| v.then_some(i))
+                .collect();
+            while let Some(i) = queue.pop_front() {
+                let x = i % DIM;
+                let y = i / DIM;
+                for j in [
+                    if x > 0 { i - 1 } else { i },
+                    if x + 1 < DIM { i + 1 } else { i },
+                    if y > 0 { i - DIM } else { i },
+                    if y + 1 < DIM { i + DIM } else { i },
+                ] {
+                    if !known[j] {
+                        known[j] = true;
+                        image[j] = image[i];
+                        queue.push_back(j);
+                    }
+                }
+            }
+            for i in 0..image.len() {
+                for j in [if i % DIM > 0 { i - 1 } else { i }, i.saturating_sub(DIM)] {
+                    for c in 0..2 {
+                        max_slope = f32::max(
+                            max_slope,
+                            f32::from(image[i][c].abs_diff(image[j][c])) * side / 65535.,
+                        );
+                    }
+                }
+            }
         }
     }
-    Ok(table)
+    Ok((table, max_slope))
 }

@@ -27,7 +27,9 @@ void main() {
         vec2 old=history_uv[c];
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,
                              warp.eye_rect.xy+half_texel,warp.eye_rect.xy+warp.eye_rect.zw-half_texel);
-        vec4 panel=textureLod(history,sample_uv,0.);
+        vec4 panel=dot(warp.delta.xyz,warp.delta.xyz)==0.
+            ? texelFetch(history,ivec2(gl_FragCoord.xy),0)
+            : textureLod(history,sample_uv,0.);
         rgb[c]=panel[c];
         if (warp.grid.w!=0 && panel.a>=1. && h.z>0. && inside(uv)) {
             vec4 t=textureGrad(original_focus,uv,(dx.xy-uv*dx.z)/h.z,(dy.xy-uv*dy.z)/h.z);
