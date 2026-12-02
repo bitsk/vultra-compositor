@@ -555,8 +555,9 @@ impl Backend {
             unsafe { device.cmd_begin_render_pass(f.cmd, &info, vk::SubpassContents::INLINE) };
         };
         let begin = |overwrite| begin_area(overwrite, panel);
-        let (flags, poses) = self.display.latch()?;
-        let latch_ns = timeline::now();
+        let (mut flags, poses) = self.display.latch()?;
+        let mut scan_poses = poses;
+        let mut latch_ns = timeline::now();
         // The acquisition path checked freshness at decode. The scanout target
         // can be later, especially if the application missed a display period.
         let target_ns = u64::try_from(f.predicted_ns.max(latch_ns))?;
@@ -584,7 +585,7 @@ impl Backend {
                 f.id, projections.count
             );
         }
-        let scan = self
+        let mut scan = self
             .atw
             .as_ref()
             .map(|_| self.display.scanout())
@@ -760,20 +761,31 @@ impl Backend {
                         self.display.hold_inputs(false);
                     }
                 }
-                begin(true);
-                let atw = self.atw.as_mut().unwrap();
-                warp_stats = self.renderer.warp(
-                    f.cmd,
-                    slot,
-                    &eyes,
-                    old,
-                    view,
-                    atw,
-                    focus.as_ref(),
-                    extent,
-                )?;
-                warped = Some(old);
-                warp_stats.scan
+                // Planning and recording a source strip can cross several
+                // tracker packets. Sample again immediately before the scan draw.
+                if band_report.is_some() {
+                    let (latest_flags, latest) = self.display.latch()?;
+                    flags = latest_flags;
+                    scan_poses = latest.filter(|p| old.near(p, 6., 0.010));
+                    latch_ns = timeline::now();
+                    let sample = self.display.scanout()?;
+                    let status = scan.as_mut().unwrap();
+                    status.sensor_sample_ns = sample.sensor_sample_ns;
+                    status.tracker_packets = sample.tracker_packets;
+                }
+                if let Some(latest) = scan_poses {
+                    let latest_eyes = self.eyes(latest);
+                    begin(true);
+                    warp_stats = self.renderer.warp(
+                        f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
+                        focus.as_ref(), extent,
+                    )?;
+                    warped = Some(old);
+                    warp_stats.scan
+                } else {
+                    begin(false);
+                    crate::VisibilityStats::default()
+                }
             } else {
                 self.job = None;
                 self.display.hold_inputs(false);
@@ -823,7 +835,7 @@ impl Backend {
                 );
             }
             let src = warped.or(fresh);
-            if let (Some(c), Some(src), Some(poses)) = (&mut self.capture, src, poses) {
+            if let (Some(c), Some(src), Some(poses)) = (&mut self.capture, src, scan_poses) {
                 c.record(
                     &self.gpu,
                     &self.display,
@@ -851,7 +863,7 @@ impl Backend {
                 f.predicted_ns,
                 src.map_or(0, |s| s.read),
                 latch_ns,
-                u8::from(poses.is_some()),
+                u8::from(scan_poses.is_some()),
                 scan.completed_frame,
                 scan.completed_ns,
                 scan.gpu_valid,
@@ -862,7 +874,7 @@ impl Backend {
                 scan.tracker_packets,
                 src.map_or(0, |s| s.sensor_ns),
                 src.map_or(0, |s| s.packets),
-                src.zip(poses).map_or(0., |(s, p)| {
+                src.zip(scan_poses).map_or(0., |(s, p)| {
                     let q = crate::atw::relative(s.poses[0].rotation, p[0].rotation);
                     (2. * q[..3]
                         .iter()
@@ -885,7 +897,7 @@ impl Backend {
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
             f.image_index,
             f.predicted_ns,
@@ -909,6 +921,7 @@ impl Backend {
             stats.opaque_cores,
             stats.culled_scissor_pixels,
             stats.opaque_colour_pixels,
+            stats.constant_field_pixels,
             stats.optical_draws,
             stats.ordered_draws,
             stats.submitted_indices,
