@@ -329,6 +329,41 @@ fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Su
     }
 }
 
+/// Apply exactly the same depth and coplanar tie rules as scene composition.
+pub(crate) fn can_occlude(
+    eye: &Eye,
+    selected: (usize, Surface),
+    candidate: (usize, Surface),
+) -> bool {
+    let projection = |s: Surface| {
+        (
+            projected_volume(eye, s.bounds_frame(), s.volume_radius()),
+            s,
+        )
+    };
+    let selected_first = selected.0 < candidate.0;
+    let focus = projection(selected.1);
+    let other = projection(candidate.1);
+    let (a, b) = if selected_first {
+        (&focus, &other)
+    } else {
+        (&other, &focus)
+    };
+    match overlap(
+        eye,
+        Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        },
+        a,
+        b,
+    ) {
+        Overlap::Disjoint => false,
+        Overlap::Ordered { a_nearer } => a_nearer != selected_first,
+        Overlap::Crossing => true,
+    }
+}
+
 fn depth_groups(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) -> Vec<Vec<usize>> {
     // Edges run from nearer to farther. Crossing pairs require both edges.
     // The two DFS passes yield strongly connected components in painter order

@@ -556,15 +556,32 @@ impl DirectRenderer {
             let eye = &eyes[i];
             let grid = &self.grids[i];
             let (bounds, _, _) = grid.surface_mesh(eye, f.frame)?;
-            let mut core = grid.solid_scissor(eye, f, bounds)?;
-            for other in surfaces {
-                if other.frame == f.frame
-                    && other.texture.map(|t| t.view) == f.texture.map(|t| t.view)
-                {
-                    continue;
+            let diagnostic = std::env::var_os("VULTRA_ATW_DIAGNOSTICS").is_some();
+            let mut core = match grid.solid_scissor(eye, f, bounds) {
+                Some(rect) => rect,
+                None => {
+                    if diagnostic {
+                        eprintln!(
+                            "DIRECT_ATW_CERT eye={} reason=unproven_solid bounds_px={} opaque_cells={} decorated={}",
+                            i,
+                            u64::from(bounds.extent.width) * u64::from(bounds.extent.height),
+                            f.coverage.solid.iter().map(|w| w.count_ones()).sum::<u32>(),
+                            u8::from(f.glass_edge)
+                        );
+                    }
+                    return None;
                 }
-                if other.volume_radius().is_none()
-                    && crate::optical_tiles::before_surface(eye, f.frame, other.frame, 0.0001)
+            };
+            let focus_position = surfaces.iter().position(|s| {
+                s.frame == f.frame && s.texture.map(|t| t.view) == f.texture.map(|t| t.view)
+            })?;
+            for (index, other) in surfaces.iter().enumerate() {
+                if index == focus_position
+                    || !crate::optical_tiles::can_occlude(
+                        eye,
+                        (focus_position, *f),
+                        (index, *other),
+                    )
                 {
                     continue;
                 }
@@ -574,9 +591,27 @@ impl DirectRenderer {
                     continue;
                 };
                 if let Some(hit) = crate::intersect_scissor(core, occluder) {
-                    core = crate::outside_window(core, hit, false)
-                        .max_by_key(|r| u64::from(r.extent.width) * u64::from(r.extent.height))?;
+                    let remainder = crate::outside_window(core, hit, false)
+                        .max_by_key(|r| u64::from(r.extent.width) * u64::from(r.extent.height));
+                    if diagnostic && remainder.is_none() {
+                        eprintln!(
+                            "DIRECT_ATW_CERT eye={} reason=occluded focus_index={} other_index={} other_textured={} other_volume={}",
+                            i,
+                            focus_position,
+                            index,
+                            u8::from(other.texture.is_some()),
+                            u8::from(other.volume_radius().is_some())
+                        );
+                    }
+                    core = remainder?;
                 }
+            }
+            if diagnostic {
+                eprintln!(
+                    "DIRECT_ATW_CERT eye={} reason=certified pixels={}",
+                    i,
+                    u64::from(core.extent.width) * u64::from(core.extent.height)
+                );
             }
             Some(core)
         })
