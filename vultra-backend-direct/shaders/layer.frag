@@ -184,17 +184,18 @@ layout(location=6) in vec3 backdrop_r;
 layout(location=7) in vec3 backdrop_g;
 layout(location=8) in vec3 backdrop_b;
 #endif
+#ifndef HAS_PANORAMA
 float over_background(int c, vec2 optical, vec2 window, vec3 ray) {
     if (window.y == 1. || !inside_optical(optical)) return window.x;
 #ifdef HAS_CAMERA
     float bg=camera_colour(c,ray);
-#elif defined(HAS_PANORAMA)
-    float bg=panorama_colour(c,sky_radiance[c],ray);
+
 #else
     float bg=sky_radiance[c];
 #endif
     return window.x + (1.-window.y)*bg;
 }
+#endif
 #endif
 
 #ifdef FUSED_PROJECTION
@@ -291,9 +292,20 @@ void main() {
 #endif
     float alpha = OUTPUT_COVERAGE ? (g.y + (1. - g.y) * scene.sky[0].a) : 1.;
     if (eye.draw.w >= 0) alpha=float(eye.draw.w)*min(r.y,min(g.y,b.y));
+#ifdef HAS_PANORAMA
+    vec3 uncovered=mix(vec3(0.),1.-vec3(r.y,g.y,b.y),
+        bvec3(inside_optical(red_blue_uv.xy),inside_optical(green_uv),inside_optical(red_blue_uv.zw)));
+    vec3 result=vec3(r.x,g.x,b.x);
+    if(any(greaterThan(uncovered,vec3(0.)))) {
+        vec3 pano=panorama_rgb(backdrop_r,backdrop_g,backdrop_b);
+        result+=uncovered*mix(sky_radiance,pano,scene.settings.y);
+    }
+    colour=vec4(result,alpha);
+#else
     colour=vec4(over_background(0,red_blue_uv.xy,r,backdrop_r),
                 over_background(1,green_uv,g,backdrop_g),
                 over_background(2,red_blue_uv.zw,b,backdrop_b), alpha);
+#endif
 #else
     if (r.y == 0. && g.y == 0. && b.y == 0.) discard;
     opacity=vec4(r.y,g.y,b.y, OUTPUT_COVERAGE ? g.y : 1.);

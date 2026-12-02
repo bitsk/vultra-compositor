@@ -29,10 +29,9 @@ layout(location=8) out vec3 backdrop_b;
 #endif
 
 #ifdef HAS_PANORAMA
-layout(location=9) out vec4 angular_r;
-layout(location=10) out vec4 angular_g;
-layout(location=11) out vec4 angular_b;
-layout(location=12) out vec3 horizontal;
+layout(location=9) out vec4 angular_g;
+layout(location=10) out vec4 chromatic_offset;
+layout(location=11) out float horizontal_g;
 // Interpolating angle times radius gives the angle of the interpolated
 // direction through second order. Two longitude charts put each cut behind
 // the other chart's selected hemisphere.
@@ -48,6 +47,21 @@ vec4 angular(vec3 r,out float h) {
     // Interpolate its magnitude, then restore the physical side per ray.
     float latitude_residual=((lat-.5)+a/3.14159265359)*len;
     return vec4(lon*h,(lon<0.?lon+1.:lon)*h,latitude_residual,len);
+}
+// A calibrated red or blue ray differs only slightly from the green ray.
+ // Measuring their angular difference in the local tangent frame is continuous
+ // across the longitude cut. The polar cap is projected per ray in the fragment.
+vec2 chromatic_arc(vec3 ray, vec3 green, float green_h) {
+    vec2 cross_dot = vec2(green.x*ray.z - green.z*ray.x, dot(green.xz,ray.xz));
+    float h = length(ray.xz);
+    vec2 latitude = vec2(green.y*h - ray.y*green_h, green_h*h + green.y*ray.y);
+    if (cross_dot.y<=0. || latitude.y<=0.) return vec2(0.);
+    vec2 slope=vec2(cross_dot.x,latitude.x)/vec2(cross_dot.y,latitude.y);
+    // atan(t) to fifth order is below float epsilon for |t| < 0.08.
+    vec2 t=slope*slope;
+    vec2 angle=slope*(1.+t*(-1./3.+t/5.));
+    if (any(greaterThan(abs(slope),vec2(.08)))) angle=atan(slope);
+    return angle*vec2(1./6.28318530718,1./3.14159265359);
 }
 #endif
 #ifdef PROJECTION_DRAW
@@ -99,9 +113,9 @@ void main() {
     green_ray = world_ray(green_blue.xy);
     blue_ray = world_ray(green_blue.zw);
 #ifdef HAS_PANORAMA
-    angular_r=angular(red_ray,horizontal.r);
-    angular_g=angular(green_ray,horizontal.g);
-    angular_b=angular(blue_ray,horizontal.b);
+    angular_g=angular(green_ray,horizontal_g);
+    chromatic_offset=vec4(chromatic_arc(red_ray,green_ray,horizontal_g),
+                          chromatic_arc(blue_ray,green_ray,horizontal_g));
 #endif
 #ifndef OPAQUE_CORE
     green_uv = green_blue.xy;

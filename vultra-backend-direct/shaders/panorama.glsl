@@ -15,10 +15,9 @@ float camera_colour(int channel,vec3 projected) {
 }
 #endif
 #ifdef HAS_PANORAMA
-layout(location=9) in vec4 angular_r;
-layout(location=10) in vec4 angular_g;
-layout(location=11) in vec4 angular_b;
-layout(location=12) in vec3 horizontal;
+layout(location=9) in vec4 angular_g;
+layout(location=10) in vec4 chromatic_offset;
+layout(location=11) in float horizontal_g;
 // Odd minimax atan on a reduced octant; reflection handles both poles and
 // the longitude cut without interpolating wrapped texture coordinates.
 float longitude(float y,float x) {
@@ -40,27 +39,29 @@ float colatitude(float y) {
     float p=1.5707288+a*(-0.2121144+a*(0.0742610-a*0.0187293));
     return half_pi-sign(y)*(half_pi-sqrt(1.-a)*p);
 }
-vec2 panorama_uv(int c,vec3 ray) {
-    const float pi=3.14159265359;
-    vec4 arc=c==0 ? angular_r : (c==1 ? angular_g : angular_b);
-    float h=length(ray.xz), blend_h=horizontal[c];
-    vec2 uv;
-    if (h<.125*arc.w) {
-        vec3 n=normalize(ray);
-        uv=vec2(longitude(n.x,-n.z)/(2.*pi),colatitude(n.y)/pi);
-    } else {
-        float lon=(ray.z>0.?arc.y:arc.x)/blend_h;
-        // Interpolation of horizontal radius exceeds the chord length.
-        // Project their difference onto the latitude tangent before sampling.
-        float lat=.5+(sign(ray.y)*arc.z-ray.y/pi)/arc.w
-            +(h-blend_h)*ray.y/(pi*dot(ray,ray));
-        uv=vec2(lon,lat);
-    }
-    uv.x+=.5+scene.settings.w/(2.*pi);
-    return uv;
+vec2 polar_uv(vec3 ray) {
+    vec3 n=normalize(ray);
+    return vec2(longitude(n.x,-n.z)*(1./6.28318530718),colatitude(n.y)*(1./3.14159265359));
 }
-float panorama_colour(int c,float sky,vec3 ray) {
-    float colour=textureLod(background_source,panorama_uv(c,ray),0.)[c];
-    return mix(sky,colour,scene.settings.y);
+vec3 panorama_rgb(vec3 red, vec3 green, vec3 blue) {
+    const float pi=3.14159265359;
+    float h=length(green.xz);
+    vec2 r,g,b;
+    if (h < .25 * angular_g.w) {
+        // Longitude becomes singular close to a pole. A whole cap uses the
+        // calibrated world-space rays, including the pole-crossing triangles.
+        r=polar_uv(red); g=polar_uv(green); b=polar_uv(blue);
+    } else {
+        float lon=(green.z>0.?angular_g.y:angular_g.x)/horizontal_g;
+        float lat=.5+(sign(green.y)*angular_g.z-green.y/pi)/angular_g.w
+            +(h-horizontal_g)*green.y/(pi*dot(green,green));
+        g=vec2(lon,lat);
+        r=g+chromatic_offset.xy;
+        b=g+chromatic_offset.zw;
+    }
+    float yaw=.5+scene.settings.w/(2.*pi);
+    return vec3(textureLod(background_source,r+vec2(yaw,0.),0.).r,
+                textureLod(background_source,g+vec2(yaw,0.),0.).g,
+                textureLod(background_source,b+vec2(yaw,0.),0.).b);
 }
 #endif
