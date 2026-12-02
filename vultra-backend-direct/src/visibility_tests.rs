@@ -491,6 +491,12 @@ fn stereo_culling_requires_filtered_occlusion_of_every_rgb_ray() {
         };
         assert_eq!(count(front,back,false),(0,2));
         assert_eq!(count(front,back,true),(1,1));
+        let scissor=grid.surface_mesh(&eye,front.frame).unwrap().0;
+        let solid=grid.solid_scissor(&eye,&front,scissor).unwrap();
+        assert!(solid.extent.width>0 && solid.extent.height>0);
+        let mut unknown=front;
+        unknown.coverage.solid=[0;2];
+        assert!(grid.solid_scissor(&eye,&unknown,scissor).is_none());
         let mut hole=front;
         hole.coverage.solid[1]&=!(1<<4);
         assert_eq!(count(hole,back,true),(0,2));
@@ -499,5 +505,145 @@ fn stereo_culling_requires_filtered_occlusion_of_every_rgb_ray() {
         assert_eq!(count(transparent,back,true),(0,2));
         back.frame.position[2] = -1.;
         assert_eq!(count(front,back,true),(0,2));
+    }
+}
+
+/// Export the actual calibrated source-order, scissor and native index choices
+/// for the independent phase-3 Vulkan runner, using its exact GTK controls.
+#[test]
+#[ignore = "requires GTK_OPTICS_KIT containing private calibrated mesh and GTK fixtures"]
+fn export_gtk_optical_occlusion() {
+    use std::{fs, path::PathBuf};
+    let dir = PathBuf::from(std::env::var_os("GTK_OPTICS_KIT").unwrap());
+    let floats = |name: &str| {
+        fs::read(dir.join(name))
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let vertices: Vec<[f32; 8]> = floats("calibration.vertices")
+        .chunks_exact(8)
+        .map(|v| v.try_into().unwrap())
+        .collect();
+    let indices: Vec<u32> = fs::read(dir.join("calibration.indices"))
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let half = indices.len() as u32 / 2;
+    let rot = [0., 1., -1., 0.];
+    let (grids, mut packed) =
+        OpticalGrid::calibrate(&vertices, &indices, [(0, half, rot), (half, half, rot)]).unwrap();
+    let texels = fs::read(dir.join("gtk.texels")).unwrap();
+    let block = floats("overlap.block");
+    let shapes = std::array::from_fn::<_, 2, _>(|i| {
+        let s = &block[32 + i * 28..];
+        let frame = Frame {
+            position: s[..3].try_into().unwrap(),
+            right: s[4..7].try_into().unwrap(),
+            down: s[8..11].try_into().unwrap(),
+            logical: [s[12], s[13]],
+            size: [s[7], s[11]],
+            curve: s[3],
+        };
+        let mut surface = island(0.)[0];
+        surface.island = None;
+        surface.frame = frame;
+        surface.corner_radius_px = s[14];
+        surface.glass_edge = true;
+        surface.texture = Some(Texture {
+            view: vk::ImageView::null(),
+            sampler: vk::Sampler::null(),
+        });
+        let bytes = 420 * 300 * 4;
+        surface.coverage.update(
+            [420, 300],
+            &texels[i * bytes..(i + 1) * bytes],
+            &[[0, 0, 420, 300]],
+        );
+        surface
+    });
+    let mut commands = Vec::new();
+    for (e, grid) in grids.iter().enumerate() {
+        let mut eye = eyes()[e];
+        eye.origin = [if e == 0 { -0.0317 } else { 0.0317 }, 0., 0.];
+        eye.fov = [
+            -0.0609 / 0.0578449,
+            0.0609 / 0.0578449,
+            0.068 / 0.0578449,
+            -0.068 / 0.0578449,
+        ];
+        eye.panel_rotation = rot;
+        eye.viewport = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: 0,
+                y: e as i32 * 1832,
+            },
+            extent: vk::Extent2D {
+                width: 1920,
+                height: 1832,
+            },
+        };
+        let start = e * half as usize;
+        let rows = optical_indices::pack_panel_strip(
+            &vertices,
+            &indices[start..start + half as usize],
+            &mut packed,
+        )
+        .unwrap();
+        let mut draws = Vec::new();
+        let mut covers = Vec::new();
+        let mut stats = VisibilityStats::default();
+        for i in [1, 0] {
+            let (scissor, first, count) = grid.surface_mesh(&eye, shapes[i].frame).unwrap();
+            if let Some(r) = grid.solid_scissor(&eye, &shapes[i], scissor) {
+                covers.push((draws.len(), r));
+            }
+            draws.push(OpticalDraw {
+                pipeline: 22,
+                core: None,
+                set: vk::DescriptorSet::null(),
+                offset: 0,
+                params: [i as i32, -1, 0, -1],
+                scissor,
+                first,
+                count,
+            });
+            stats.optical_draws += 1;
+            stats.ordered_draws += 1;
+            stats.planar_windows += 1;
+            stats.submitted_indices += u64::from(count);
+            stats.surface_pixels[e] +=
+                u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
+        }
+        optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), false, &mut stats);
+        assert!(stats.culled_scissor_pixels > 32768);
+        for d in draws {
+            commands.extend_from_slice(&[
+                e as u32,
+                d.params[0] as u32,
+                d.scissor.offset.x as u32,
+                d.scissor.offset.y as u32,
+                d.scissor.extent.width,
+                d.scissor.extent.height,
+                d.first,
+                d.count,
+            ]);
+        }
+        eprintln!(
+            "eye={e} removed_scissor_pixels={}",
+            stats.culled_scissor_pixels
+        );
+    }
+    for (name, values) in [("cropped.draws", commands), ("cropped.indices", packed)] {
+        fs::write(
+            dir.join(name),
+            values
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
     }
 }

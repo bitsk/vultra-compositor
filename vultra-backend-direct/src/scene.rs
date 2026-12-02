@@ -174,6 +174,7 @@ pub struct VisibilityStats {
     pub generic_windows: usize,
     pub planar_windows: usize,
     pub opaque_cores: usize,
+    pub culled_scissor_pixels: u64,
     pub visible: usize,
     pub overwrites_panel: bool,
     pub optical_draws: usize,

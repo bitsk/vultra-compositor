@@ -6,6 +6,7 @@ mod backend;
 mod companion;
 mod native;
 mod optical_indices;
+mod optical_occlusion;
 pub use backend::Backend;
 pub use native::{ControllerRay, Display};
 mod optical_tiles;
@@ -728,6 +729,7 @@ impl DirectRenderer {
         let mut next = 0;
         let mut plans: [Vec<OpticalDraw>; 2] = Default::default();
         let mut camera_window = [None; 2];
+        let mut covers: [Vec<(usize, vk::Rect2D)>; 2] = Default::default();
         for (eye_index, (eye, regions)) in eyes.iter().zip(regions).enumerate() {
             let area = eye.viewport;
             let cores = self.graphics.pipelines[0][0] != vk::Pipeline::null()
@@ -954,6 +956,12 @@ impl DirectRenderer {
                         -1
                     };
                     let params = [source as i32, rank, 0, mark];
+                    if self.scene_optimizations && !self.graphics.atw && cores && rank < 0
+                        && matches!(pipelines[i], 4 | 10 | 22)
+                        && let Some(rect) = grid.solid_scissor(eye, &region.surfaces[i], scissor)
+                    {
+                        covers[eye_index].push((draws.len(), rect));
+                    }
                     draws.push(OpticalDraw {
                         pipeline: pipelines[i],
                         core: if cores
@@ -1052,6 +1060,11 @@ impl DirectRenderer {
                     }
                 }
                 stats.submitted_indices += u64::from(draws[0].count);
+            }
+            if !covers[eye_index].is_empty() {
+                let rows = self.panel_ranges.as_ref().map(|r| &r[eye_index]);
+                optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows,
+                    panel_ranges.is_some(), &mut stats);
             }
             let viewport = vk::Viewport {
                 x: area.offset.x as f32,

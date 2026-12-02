@@ -179,7 +179,7 @@ fn support(f: Frame, origin: [f32; 3], axis: [f32; 3]) -> [f32; 2] {
 /// Prove order by a separating plane, or by containment inside the convex
 /// volume of a cylinder containing the eye. An ambiguous pair retains its
 /// per-ray depth comparison, including a viewer outside concentric cylinders.
-fn before_surface(eye: &Eye, first: Frame, second: Frame, eps: f32) -> bool {
+pub(crate) fn before_surface(eye: &Eye, first: Frame, second: Frame, eps: f32) -> bool {
     if second.curve == 0. {
         let n = second.normal();
         let side = dot(sub(eye.origin, second.position), n);
@@ -800,6 +800,100 @@ impl OpticalGrid {
             extent.hi[0] / f.logical[0] + guard,
             extent.hi[1] / f.logical[1] + guard,
         ])
+    }
+
+    /// Largest rectangular union of opaque physical cells in this draw's scissor.
+    /// All three actual optical rays, including their filter footprint, must pass.
+    pub(crate) fn solid_scissor(
+        &self,
+        eye: &Eye,
+        surface: &Surface,
+        draw: vk::Rect2D,
+    ) -> Option<vk::Rect2D> {
+        const LEVEL: usize = 5;
+        const SIDE: usize = 1 << LEVEL;
+        if !surface.coverage.has_solid()
+            || surface.frame.curve != 0.
+            || surface.texture.is_none()
+            || !matches!(surface.effect, crate::SurfaceEffect::None)
+            || surface.tint[3] != 1.
+            || u64::from(draw.extent.width) * u64::from(draw.extent.height) < 32768
+        {
+            return None;
+        }
+        let view = eye.viewport;
+        if view.extent.width == 0 || view.extent.height == 0 {
+            return None;
+        }
+        let tile_range = |offset: i32, length: u32, size: u32| {
+            let lo = offset.max(0) as u64;
+            let hi = lo + u64::from(length);
+            let scale = |n: u64| (n * SIDE as u64).min(u64::from(size) * SIDE as u64);
+            ((scale(lo) / u64::from(size)) as usize)
+                ..((scale(hi).div_ceil(u64::from(size))) as usize)
+        };
+        let xs = tile_range(
+            draw.offset.x - view.offset.x,
+            draw.extent.width,
+            view.extent.width,
+        );
+        let ys = tile_range(
+            draw.offset.y - view.offset.y,
+            draw.extent.height,
+            view.extent.height,
+        );
+        let mut heights = [0usize; SIDE + 1];
+        let mut best = [0usize; 4];
+        let mut largest = 0;
+        for y in ys {
+            // Largest rectangle under the histogram of consecutive certified rows.
+            let mut stack = [(0usize, 0usize); SIDE + 1];
+            let mut len = 0;
+            for x in xs.start..=xs.end {
+                let solid = x < xs.end && {
+                    let tile = self.levels[LEVEL][y * SIDE + x];
+                    tile.end != 0 && Self::proves_solid(eye, surface, tile, true)
+                };
+                heights[x] = if solid { heights[x] + 1 } else { 0 };
+                let mut left = x;
+                while len > 0 && stack[len - 1].1 > heights[x] {
+                    len -= 1;
+                    let (start, height) = stack[len];
+                    left = start;
+                    let area = (x - start) * height;
+                    if area > largest {
+                        largest = area;
+                        best = [start, y + 1 - height, x, y + 1];
+                    }
+                }
+                if heights[x] > 0 && (len == 0 || stack[len - 1].1 < heights[x]) {
+                    stack[len] = (left, heights[x]);
+                    len += 1;
+                }
+            }
+        }
+        if largest == 0 {
+            return None;
+        }
+        // Inset one physical pixel at the union's exterior; internal seams have
+        // the same proof on both sides and need no additional raster draw.
+        let edges = |lo: usize, hi: usize, size: u32| {
+            let l = (lo as u32 * size).div_ceil(SIDE as u32) + 1;
+            let r = (hi as u32 * size / SIDE as u32).saturating_sub(1);
+            (l, r.saturating_sub(l))
+        };
+        let (x, width) = edges(best[0], best[2], view.extent.width);
+        let (y, height) = edges(best[1], best[3], view.extent.height);
+        crate::intersect_scissor(
+            draw,
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: view.offset.x + x as i32,
+                    y: view.offset.y + y as i32,
+                },
+                extent: vk::Extent2D { width, height },
+            },
+        )
     }
 
     pub(crate) fn opaque_core(
