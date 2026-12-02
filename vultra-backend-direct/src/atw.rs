@@ -493,7 +493,8 @@ impl Atw {
             && self
                 .images
                 .iter()
-                .any(|i| i.source.is_some_and(|s| s.frame == status.completed_frame))
+                .any(|i| i.ready_after == status.completed_frame
+                    && i.source.is_some_and(|s| s.frame == status.completed_frame))
         {
             self.last_scene_gpu_ns = status.completed_gpu_ns;
         }
@@ -824,7 +825,11 @@ impl DirectRenderer {
             let y = rect.offset.y as f32;
             let width = rect.extent.width as f32;
             let height = rect.extent.height as f32;
-            let focus = focus.filter(|f| f.texture.is_some() && Some(f.frame) == source.focus);
+            // A focus plane crossing the eye plane has unbounded projected UVs.
+            // Cull its conservative world-space bound before building a full-eye clip.
+            let focus = focus.filter(|f| {
+                f.texture.is_some() && Some(f.frame) == source.focus && eye.visible(f.frame)
+            });
             let mut u = WarpUniform {
                 sky: [panorama.map_or(0., |p| p.blend), panorama.map_or(0., |p| p.yaw_radians), theme.optics[0], theme.optics[1]],
                 sky_colours: theme.sky,

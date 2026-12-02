@@ -682,11 +682,14 @@ impl Backend {
             let refresh_estimate = projections.is_none()
                 && !camera_selected
                 && mature.is_some_and(|(old, _)| !old.near(&poses, 0.5, 0.002))
+                && !focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)))
                 && latch_ns - self.last_native_latch >= 250_000_000;
             let produce = !refresh_estimate && self.job.is_none()
                 && self.scene_ready
                 && !static_source
-                && full_cost > physical * 9 / 10;
+                // Reserve time for submission, scanout and growing window coverage
+                // between the completed GPU sample and this display deadline.
+                && full_cost > physical * 3 / 4;
             let reuse = mature.filter(|(old, _)| {
                 old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
@@ -723,7 +726,7 @@ impl Backend {
             };
             let stats = if let Some((old, view)) = reuse {
                 if produce {
-                    let count = ((full_cost.saturating_mul(3) + physical - 1) / physical)
+                    let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
                         .clamp(2, 24) as u32;
                     let count = if projections.is_some() {
                         self.projection_budget.band_count(physical).max(count)

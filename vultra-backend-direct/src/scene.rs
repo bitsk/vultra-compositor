@@ -32,7 +32,7 @@ impl Eye {
         ]
     }
 
-    fn visible(&self, f: Frame) -> bool {
+    pub(super) fn visible(&self, f: Frame) -> bool {
         // Arc length bounds chord distance for every cylindrical point, so this
         // sphere may retain extra geometry but can never cut a visible corner.
         let radius = f.size[0].hypot(f.size[1]) * 0.5;
