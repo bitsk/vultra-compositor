@@ -30,6 +30,7 @@ struct Pixels {
 struct Snapshot {
     aether_revision: u64,
     visuals: u8,
+    replay_hands: Option<(u64, [xr_component_ipc::debug_replay::Hand; 2])>,
     controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
     geometry: Vec<Geometry>,
     pixels: Option<Vec<Pixels>>,
@@ -152,11 +153,14 @@ fn produce(
         } else {
             d.invalidate_horizon_head();
         }
-        if let Some(seat) = &mut replay {
-            seat.poll(&mut d, dt)?;
-        } else if let Some(host) = &mut host {
-            host.poll(&mut d, fb.head, fov)?;
-        }
+        let replay_hands = if let Some(seat) = &mut replay {
+            seat.poll(&mut d, dt)?
+        } else {
+            if let Some(host) = &mut host {
+                host.poll(&mut d, fb.head, fov)?;
+            }
+            None
+        };
         let changed = d
             .panels(xr_shell_raster::rasterize, false)?
             .map(|(_, layout)| layout);
@@ -221,8 +225,12 @@ fn produce(
         });
         let scene = Snapshot {
             aether_revision: d.aether_revision(),
-            visuals: if o.replay.is_none() { d.controller_visuals } else { 0 },
+            visuals: d.controller_visuals,
+            replay_hands,
             controller_hits: std::array::from_fn(|i| {
+                if let Some((_, hands)) = replay_hands {
+                    return d.ray_feedback(hands[i].origin, hands[i].direction, ["virtual:left","virtual:right"][i]);
+                }
                 let ray = rays[i]?;
                 d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
             }),
@@ -365,6 +373,9 @@ pub(super) fn run(
                 if restored != scene.restore {
                     backend.restore_aether(&input, scene.generated);
                     restored = scene.restore;
+                }
+                if o.replay.is_some() {
+                    backend.set_replay_visuals(scene.replay_hands)?;
                 }
                 backend.controller_visuals = scene.visuals;
                 backend.controller_hits = scene.controller_hits;

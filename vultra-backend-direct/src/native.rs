@@ -136,6 +136,7 @@ pub struct Display {
     hold_inputs: Option<unsafe extern "C" fn(Handle, u32)>,
     scanout: Option<unsafe extern "C" fn(Handle, *mut Scanout) -> i32>,
     pub info: DisplayGpu,
+    controller_target: unsafe extern "C" fn(Handle, u32) -> vk::Framebuffer,
     overwrite: unsafe extern "C" fn(Handle, u32, *mut vk::RenderPass, *mut vk::Framebuffer) -> i32,
     begin: Begin,
     latch: Latch,
@@ -170,6 +171,7 @@ impl Display {
                 .context("load in-process direct display provider")?;
             let open: Open = *lib.get(b"vultra_direct_open\0")?;
             let read_ffr: unsafe extern "C" fn(Handle) -> u32 = *lib.get(b"vultra_direct_ffr_state\0")?;
+            let controller_target = *lib.get(b"vultra_direct_controller_target\0")?;
             let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
             let begin = *lib.get(b"vultra_direct_begin\0")?;
             let latch = *lib.get(b"vultra_direct_latch\0")?;
@@ -219,6 +221,7 @@ impl Display {
                     None
                 },
                 info: info.assume_init(),
+                controller_target,
                 overwrite,
                 begin,
                 latch,
@@ -375,6 +378,11 @@ impl Display {
             )
         }
     }
+    pub fn controller_target(&self, image: u32) -> Result<vk::Framebuffer> {
+        let fb = unsafe { (self.controller_target)(self.handle, image) };
+        ensure!(fb != vk::Framebuffer::null(), "missing controller framebuffer");
+        Ok(fb)
+    }
     pub fn overwrite_target(&self, image: u32) -> Result<(vk::RenderPass, vk::Framebuffer)> {
         let mut pass = vk::RenderPass::null();
         let mut fb = vk::Framebuffer::null();
@@ -413,6 +421,9 @@ impl Display {
             check((self.begin)(self.handle, frame.as_mut_ptr()), "acquire")?;
             Ok(frame.assume_init())
         }
+    }
+    pub(crate) fn isolated_replay(&self) -> bool {
+        self.replay.get().is_some()
     }
     pub fn attach_replay(&self, dir: &std::path::Path) -> Result<()> {
         let head = xr_component_ipc::debug_replay::Receiver::open(dir, "tracking.sock")?;

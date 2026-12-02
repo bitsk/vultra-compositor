@@ -333,8 +333,12 @@ pub(crate) struct Atw {
     next: usize,
     pub grid: [[i32; 3]; 2],
     pub last_scene_gpu_ns: u64,
+    previous_scene_gpu_ns: u64,
+    measured_scene: Option<i64>,
+    native_submissions: [Option<i64>; 8],
 }
 pub(crate) struct OpticalAtlas {
+    pub(crate) coverage: crate::atw_optics::InverseCoverage,
     lut: HistoryImage,
     staging: Buffer,
     uploaded: bool,
@@ -372,7 +376,7 @@ impl OpticalAtlas {
                 None,
             )?
         };
-        Ok(Self { lut, staging, sampler, uploaded: false, slope })
+        Ok(Self { coverage: crate::atw_optics::InverseCoverage::new(&table), lut, staging, sampler, uploaded: false, slope })
     }
     pub fn texture(&self, view: vk::ImageView) -> Texture {
         Texture {
@@ -481,6 +485,9 @@ impl Atw {
             next: 0,
             grid,
             last_scene_gpu_ns: 0,
+            previous_scene_gpu_ns: 0,
+            measured_scene: None,
+            native_submissions: [None; 8],
         })
     }
     pub fn invalidate(&mut self) {
@@ -488,15 +495,28 @@ impl Atw {
             image.source = None;
         }
     }
+    /// A single marginal overrun does not justify retiring a moving desktop
+    /// into a multi-scan history job. A full-period miss still acts immediately.
+    pub fn native_fits(&self, period_ns: i64, external: bool) -> bool {
+        let period = period_ns.max(1) as u64;
+        if external {
+            return self.last_scene_gpu_ns <= period * 3 / 4;
+        }
+        self.last_scene_gpu_ns < period
+            && self.last_scene_gpu_ns.min(self.previous_scene_gpu_ns) <= period * 7 / 8
+    }
+    pub fn submitted_native(&mut self, frame: i64) {
+        self.native_submissions[frame.rem_euclid(8) as usize] = Some(frame);
+    }
+
     pub fn mature(&mut self, status: &Scanout) -> Option<(Source, vk::ImageView)> {
         if status.gpu_valid != 0
-            && self
-                .images
-                .iter()
-                .any(|i| i.ready_after == status.completed_frame
-                    && i.source.is_some_and(|s| s.frame == status.completed_frame))
+            && self.measured_scene != Some(status.completed_frame)
+            && self.native_submissions[status.completed_frame.rem_euclid(8) as usize] == Some(status.completed_frame)
         {
+            self.previous_scene_gpu_ns = self.last_scene_gpu_ns;
             self.last_scene_gpu_ns = status.completed_gpu_ns;
+            self.measured_scene = Some(status.completed_frame);
         }
         self.images
             .iter()

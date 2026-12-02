@@ -102,6 +102,82 @@ impl Controllers {
         }
     }
 
+    /// Bound every transformed model, beam and endpoint before loading scanout
+    /// colour into tiles for the late overlay. The model radius includes the
+    /// authored artwork rotation. Projection bounds of the convex beam are
+    /// bounded by the endpoint boxes when both are ahead of the near plane.
+    pub fn render_area(
+        &self,
+        atlas: &crate::atw::OpticalAtlas,
+        eyes: &[Eye; 2],
+        hands: &[Option<ControllerRay>; 2],
+        hits: &[Option<RayFeedback>; 2],
+        mask: u8,
+    ) -> vk::Rect2D {
+        use hyperspace_scene::spatial::{IDLE_RAY_LENGTH_M, add, scale, sub};
+        let mut limit = [i32::MAX, i32::MAX, 0, 0];
+        for (e, eye) in eyes.iter().enumerate() {
+            let mut uv = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            let mut include = |p, radius: f32| {
+                let [x, y, z] = crate::optical_tiles::eye_space(eye, sub(p, eye.origin));
+                if -z <= radius + 0.05 {
+                    uv = [-1., -1., 2., 2.];
+                    return;
+                }
+                let [l, r, t, b] = eye.fov;
+                for d in [-z - radius, -z + radius] {
+                    uv[0] = uv[0].min(((x - radius) / d - l) / (r - l));
+                    uv[2] = uv[2].max(((x + radius) / d - l) / (r - l));
+                    uv[1] = uv[1].min(((y + radius) / d - t) / (b - t));
+                    uv[3] = uv[3].max(((y - radius) / d - t) / (b - t));
+                }
+            };
+            for (side, sample) in hands.iter().enumerate() {
+                let Some(hand) = sample else {
+                    continue;
+                };
+                if mask & 1 != 0 {
+                    include(hand.grip.position, self.models[side].radius_m() + 0.001);
+                }
+                if mask & 2 != 0 {
+                    let distance = hits[side]
+                        .as_ref()
+                        .map_or(IDLE_RAY_LENGTH_M, |h| h.distance_m);
+                    // Match the rotated local -Z beam in controller.vert. Ray
+                    // direction also carries hit-test intent and can diverge.
+                    let [x, y, z, w] = hand.aim_orientation;
+                    let axis = [
+                        -2. * (x * z + w * y),
+                        -2. * (y * z - w * x),
+                        -1. + 2. * (x * x + y * y),
+                    ];
+                    include(hand.origin, 0.003);
+                    include(add(hand.origin, scale(axis, distance)), 0.020);
+                }
+            }
+            let rect = atlas.coverage.panel_bounds(e, eye.viewport, uv);
+            limit[0] = limit[0].min(rect.offset.x);
+            limit[1] = limit[1].min(rect.offset.y);
+            limit[2] = limit[2].max(rect.offset.x + rect.extent.width as i32);
+            limit[3] = limit[3].max(rect.offset.y + rect.extent.height as i32);
+        }
+        vk::Rect2D {
+            offset: vk::Offset2D {
+                x: limit[0],
+                y: limit[1],
+            },
+            extent: vk::Extent2D {
+                width: (limit[2] - limit[0]) as u32,
+                height: (limit[3] - limit[1]) as u32,
+            },
+        }
+    }
+
     pub fn draw(
         &self,
         device: &ash::Device,

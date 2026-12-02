@@ -54,6 +54,7 @@ pub struct Backend {
     pub controller_visuals: u8,
     pub controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
     last_hand_mask: u8,
+    replay_visuals: [Option<super::ControllerRay>; 2],
     atw: Option<Atw>,
     job: Option<SceneJob>,
     projection_budget: crate::projection_budget::ProjectionBudget,
@@ -186,7 +187,7 @@ impl Backend {
             } else {
                 None
             },
-            controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0,
+            controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0, replay_visuals: [None; 2],
             atw,
             job: None,
             projection_budget: Default::default(),
@@ -461,6 +462,52 @@ impl CompositorBackend for Backend {
 }
 
 impl Backend {
+    /// Isolated input is a render-only source here. The physical input seat
+    /// and haptics never consume these model poses or trigger indicators.
+    pub fn set_replay_visuals(
+        &mut self,
+        sample: Option<(u64, [xr_component_ipc::debug_replay::Hand; 2])>,
+    ) -> Result<()> {
+        use xr_component_ipc::debug_replay::{Hand, Head, MAX_AGE_NS};
+        ensure!(
+            self.display.isolated_replay(),
+            "virtual controller models require an isolated replay"
+        );
+        self.replay_visuals = sample.map_or([None; 2], |(time, hands)| {
+            hands.map(|h| {
+                // A neutral sample in the wire format has no hand in the scene.
+                if h == Hand::default() || !h.valid() {
+                    return None;
+                }
+                let [x, y, z] = h.direction;
+                let orientation = Head {
+                    angles: [
+                        (-x).atan2(-z).to_degrees(),
+                        y.clamp(-1., 1.).asin().to_degrees(),
+                        0.,
+                    ],
+                    position: h.origin,
+                }
+                .rotation();
+                Some(super::ControllerRay {
+                    received_ns: time,
+                    expires_ns: time.saturating_add(MAX_AGE_NS),
+                    origin: h.origin,
+                    direction: h.direction,
+                    trigger: f32::from(h.trigger),
+                    grip: Pose {
+                        rotation: orientation,
+                        position: h.origin,
+                    },
+                    aim_orientation: orientation,
+                    controls_valid: 1,
+                    ..Default::default()
+                })
+            })
+        });
+        Ok(())
+    }
+
     pub fn present_with_aether(
         &mut self,
         scene: &Scene,
@@ -583,11 +630,15 @@ impl Backend {
         let (mut flags, poses) = self.display.latch()?;
         let mut scan_poses = poses;
         let read_hands = || std::array::from_fn(|side| {
-            (poses.is_some() && self.controllers.is_some() && self.controller_visuals != 0)
-                .then(|| self.display.controller_ray(side as u32)).flatten()
+            if poses.is_none() || self.controllers.is_none() || self.controller_visuals == 0 { return None; }
+            if self.display.isolated_replay() {
+                let now = timeline::now() as u64;
+                self.replay_visuals[side].filter(|r| r.received_ns <= now && now <= r.expires_ns)
+            } else {
+                self.display.controller_ray(side as u32)
+            }
         });
         let mut hands: [Option<super::ControllerRay>; 2] = read_hands();
-        let mut hands_in_scan = false;
         let mut latch_ns = timeline::now();
         // The acquisition path checked freshness at decode. The scanout target
         // can be later, especially if the application missed a display period.
@@ -647,6 +698,7 @@ impl Backend {
         let focus_key = identity.finish();
         self.renderer.atw_focus = focus.and_then(|s| Some((s.frame, s.texture?.view)));
         let mut fresh = None;
+        let mut copy_native_history = false;
         let mut warped = None;
         let mut reuse_fallback = false;
         let mut band_report = None;
@@ -676,25 +728,23 @@ impl Backend {
                     && old.presentation.map(|p| (p.model, p.halo_progress))
                         == companion.map(|p| (p.model, p.halo_progress))
             });
-            // A desktop that became cheap (for example when turning away from a
-            // window) must not be stuck using the last expensive full-frame cost.
-            // Sample its native cost again after a change in viewing direction.
-            let refresh_estimate = projections.is_none()
+            // Refresh the estimate even when the focus remains in view. Its
+            // coverage, shader cost and GPU clock can all change during a
+            // turn. Only start a probe between complete immutable generations.
+            let focus_visible = focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)));
+            let refresh_estimate = self.job.is_none()
+                && self.scene_ready
+                && projections.is_none()
                 && !camera_selected
-                && mature.is_some_and(|(old, _)| !old.near(&poses, 0.5, 0.002))
-                && !focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)))
-                && latch_ns - self.last_native_latch >= 250_000_000;
+                && mature.is_some_and(|(old, _)| !old.near(&poses, 0.10, 0.0003))
+                && latch_ns - self.last_native_latch >= if focus_visible { 800_000_000 } else { 250_000_000 };
             // The scene worker owns UI changes, not head motion. Its latest
             // immutable scene can be drawn natively from fresh 6DoF eye poses
             // while the next UI tick is still running.
-            let native_budget = full_cost > 0 && full_cost <= physical * 3 / 4;
-            let waiting_for_scene = !self.scene_ready && !native_budget;
+            let fits = self.atw.as_ref().is_none_or(|a| a.native_fits(physical, projections.is_some() || camera_selected));
+            let waiting_for_scene = !self.scene_ready && !fits;
             let produce = !refresh_estimate && self.job.is_none()
-                && self.scene_ready
-                && !static_source
-                // Reserve time for submission, scanout and growing window coverage
-                // between the completed GPU sample and this display deadline.
-                && full_cost > physical * 3 / 4;
+                && self.scene_ready && !static_source && !fits;
             let reuse = mature.filter(|(old, _)| {
                 old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
@@ -705,7 +755,20 @@ impl Backend {
             });
             reuse_fallback = reuse.is_none() && mature.is_some()
                 && (self.job.is_some() || waiting_for_scene || produce);
-            let capturing = reuse.is_none() || produce;
+            // A moving desktop still gets a new native scene at every scan.
+            // Keep the previous *completed* clean history for a bounded two
+            // additional intervals when its layers and reprojection are safe.
+            // Avoid a full sensor-panel transfer on those native scans.
+            let recent_history = mature.is_some_and(|(old, _)| {
+                settled && old.settled && old.revision == self.revision
+                    && old.focus_key == focus_key && old.focus == focus.map(|s| s.frame)
+                    && old.presentation.map(|p| (p.model, p.halo_progress))
+                        == companion.map(|p| (p.model, p.halo_progress))
+                    && f.predicted_ns.saturating_sub(old.predicted) < 3 * physical
+                    && old.near(&poses, 4.5, 0.012)
+            });
+            copy_native_history = self.atw.is_some() && reuse.is_none() && !recent_history;
+            let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
                     .focus_core(&eyes, focus.as_ref(), &surfaces, projections.is_some())
@@ -831,11 +894,10 @@ impl Backend {
                 }
                 let latest_eyes = self.eyes(warp_pose);
                 hands = read_hands();
-                hands_in_scan = hands.iter().any(Option::is_some);
-                begin(!hands_in_scan);
+                begin(true);
                 warp_stats = self.renderer.warp(
                     f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
-                    self.atlas.as_ref().unwrap(), usize::from(!hands_in_scan),
+                    self.atlas.as_ref().unwrap(), 1,
                     focus.as_ref(), panorama, &theme, extent,
                 )?;
                 warped = Some(old);
@@ -878,17 +940,21 @@ impl Backend {
                 controller.draw(device, f.cmd, eyes, &hands, query, self.controller_visuals, &self.controller_hits);
             }
         };
-        if hands_in_scan { draw_hands(); }
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
         if let (Some(atw), Some(scan), Some(src)) = (&mut self.atw, &scan, fresh) {
-            atw.copy(f.cmd, scan.image, src, f.id, panel, true);
+            atw.submitted_native(f.id);
+            if copy_native_history {
+                atw.copy(f.cmd, scan.image, src, f.id, panel, true);
+            }
         }
-        if visible_hands != 0 && !hands_in_scan {
+        if visible_hands != 0 {
             // Native history has already been captured clean. Load scanout colour
             // and clear its transient depth for late tracked geometry only.
             let controller = self.controllers.as_ref().unwrap();
+            let area = controller.render_area(self.atlas.as_ref().unwrap(), controller_eyes.as_ref().unwrap(),
+                &hands, &self.controller_hits, self.controller_visuals);
             let info = vk::RenderPassBeginInfo::default().render_pass(controller.pass)
-                .framebuffer(f.framebuffer).render_area(panel).clear_values(&clear);
+                .framebuffer(self.display.controller_target(f.image_index)?).render_area(area).clear_values(&clear);
             unsafe {
                 device.cmd_pipeline_barrier(f.cmd, vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(),
@@ -903,9 +969,10 @@ impl Backend {
             self.controllers.as_mut().unwrap().submitted_queries(slot, visible_hands, self.controller_visuals);
         }
         if visible_hands != self.last_hand_mask || (visible_hands != 0 && self.frames % 72 == 0) {
-            eprintln!("DIRECT_CONTROLLERS frame={} hands={} visuals={} stereo={} path={}",
+            eprintln!("DIRECT_CONTROLLERS frame={} hands={} visuals={} stereo={} path={} source={}",
                 f.id,visible_hands,self.controller_visuals, if visible_hands != 0 {2} else {0},
-                if hands_in_scan {"warp"} else {"native"});
+                if warped.is_some() {"warp"} else {"native"},
+                if self.display.isolated_replay() {"isolated-replay"} else {"physical"});
             self.last_hand_mask = visible_hands;
         }
         if let Some(scan) = &scan {
@@ -938,7 +1005,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -982,7 +1049,8 @@ impl Backend {
                 warp_stats.hidden_pixels[0],
                 warp_stats.hidden_pixels[1],
                 u8::from(self.display.ffr_available),
-                u8::from(self.display.ffr_enabled)
+                u8::from(self.display.ffr_enabled),
+                u8::from(copy_native_history)
             );
         }
         self.display.present()?;

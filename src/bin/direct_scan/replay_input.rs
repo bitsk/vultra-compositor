@@ -69,7 +69,7 @@ impl Seat {
             previous: Default::default(),
         })
     }
-    pub fn poll(&mut self, d: &mut Desktop, dt: f32) -> Result<()> {
+    pub fn poll(&mut self, d: &mut Desktop, dt: f32) -> Result<Option<(u64, Hands)>> {
         let (mut edges, latest) = {
             let mut m = self.mailbox.lock().unwrap();
             (std::mem::take(&mut m.edges), m.latest)
@@ -86,7 +86,8 @@ impl Seat {
                 self.dispatch(d, Some(h), 0.)?;
             }
         }
-        self.dispatch(d, current, dt)
+        self.dispatch(d, current, dt)?;
+        Ok(latest.filter(|(t, _)| now.saturating_sub(*t) <= MAX_AGE_NS))
     }
 
     fn dispatch(&mut self, d: &mut Desktop, hands: Option<Hands>, dt: f32) -> Result<()> {
