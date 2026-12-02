@@ -768,7 +768,9 @@ impl DirectRenderer {
             let area = eye.viewport;
             let cores = self.graphics.pipelines[0][0] != vk::Pipeline::null()
                 && projections.is_none()
-                && regions.iter().all(|r| r.ordered);
+                && regions.iter().all(|r| {
+                    r.ordered || companion::enclosing_halo(&r.surfaces).is_some()
+                });
             let draws = &mut plans[eye_index];
             let grid = &self.grids[eye_index];
             let backdrop = projections.is_none()
@@ -844,6 +846,11 @@ impl DirectRenderer {
                     theme,
                     if backdrop { panorama } else { None },
                 )?;
+                if p == 0 && (!ranked || pair.is_some()) {
+                    self.graphics.companions.project_faces(
+                        &mut scene, eye, &region.surfaces, &region.bounds,
+                    );
+                }
                 if backdrop && let Some(c) = camera {
                     scene.camera = c.eyes[eye_index];
                 }
@@ -1027,7 +1034,7 @@ impl DirectRenderer {
                     stats.optical_draws += 1;
                     stats.generic_windows += usize::from(pipelines[i] == 4);
                     stats.planar_windows += usize::from(matches!(pipelines[i], 10 | 22));
-                    stats.ordered_draws += usize::from(!ranked);
+                    stats.ordered_draws += usize::from(!ranked || pair.is_some());
                     stats.submitted_indices += u64::from(count);
                     stats.surface_pixels[eye_index] +=
                         u64::from(scissor.extent.width) * u64::from(scissor.extent.height);

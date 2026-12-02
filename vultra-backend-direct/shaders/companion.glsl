@@ -71,7 +71,7 @@ bool intersect_ellipsoid(vec3 o, vec3 d, vec3 center, vec3 inv_axes,
     return true;
 }
 
-bool hit_volume(Shape shape, vec3 origin, vec3 direction, bool halo, out Hit hit) {
+bool hit_volume(Shape shape, vec3 origin, vec3 direction, bool halo, uint faces, out Hit hit) {
     float radius=shape.effect.x;
     vec3 rel=origin-shape.center_radius.xyz;
     if (!within_sphere(rel,direction,radius,1e25)) return false;
@@ -92,8 +92,10 @@ bool hit_volume(Shape shape, vec3 origin, vec3 direction, bool halo, out Hit hit
             hit.optical_material=part.w;
         }
     }
-    for(int i=0;i<header.w;++i) {
-        int face=header.z+4*i;
+    uint pending=faces&((1u<<header.w)-1u);
+    while (pending!=0u) {
+        int face=header.z+4*findLSB(pending);
+        pending&=pending-1u;
         vec4 plane=companion.lanes[face];
         float denom=dot(plane.xyz,d);
         if(denom>=0.) continue;
@@ -112,7 +114,7 @@ bool hit_volume(Shape shape, vec3 origin, vec3 direction, bool halo, out Hit hit
 }
 
 bool hit_companion(Shape shape, vec3 origin, vec3 direction, out Hit hit) {
-    return hit_volume(shape,origin,direction,shape.effect.z>=0.,hit);
+    return hit_volume(shape,origin,direction,shape.effect.z>=0.,0xffffffffu,hit);
 }
 
 vec2 shade_volume(int channel,Shape shape,Hit hit,vec3 ray,bool halo) {

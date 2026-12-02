@@ -164,6 +164,8 @@ pub(crate) struct Scene {
     projected_bounds: [[f32; 4]; MAX_SURFACES],
     projections: [ProjectedEye; MAX_PROJECTIONS],
     pub(crate) camera: crate::qsp1::CameraEye,
+    pub(crate) face_grid_owner: [i32; 4],
+    pub(crate) face_cells: [[u32; 4]; 16],
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +233,8 @@ impl Scene {
             projected_bounds,
             projections: [ProjectedEye::default(); MAX_PROJECTIONS],
             camera: Default::default(),
+            face_grid_owner: [-1; 4],
+            face_cells: [[0; 4]; 16],
         };
         let mut sources = Vec::with_capacity(surfaces.len());
         for (i, s) in surfaces.iter().enumerate() {

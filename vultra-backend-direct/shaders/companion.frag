@@ -2,6 +2,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define COMPANION_FRAGMENT
+#define COMPANION_FACE_GRID
 #include "scene_block.glsl"
 #include "companion.glsl"
 layout(push_constant) uniform Eye {
@@ -18,6 +19,14 @@ layout(location=0,index=1) out vec4 opacity;
 layout(constant_id=0) const bool OUTPUT_COVERAGE = false;
 #include "layer_depth.glsl"
 
+uint face_mask(int i,vec2 uv) {
+    if (scene.face_grid_owner.x!=i) return 0xffffffffu;
+    vec4 bounds=scene.projected_bounds[i];
+    ivec2 cell=ivec2(clamp(8.*(uv-bounds.xy)/(bounds.zw-bounds.xy),vec2(0.),vec2(7.)));
+    int index=8*cell.y+cell.x;
+    return scene.face_cells[index/4][index%4];
+}
+
 // The optical mesh interpolates a separate world ray for each subpixel.
 vec2 component(int c, vec3 ray, vec2 uv) {
     if (!inside_optical(uv)) return vec2(0.);
@@ -29,13 +38,13 @@ vec2 component(int c, vec3 ray, vec2 uv) {
 #else
     bool halo=s.effect.z>=0.;
 #endif
-    bool first=inside_bounds(i,uv) && hit_volume(s,eye.origin.xyz,ray,halo,h);
+    bool first=inside_bounds(i,uv) && hit_volume(s,eye.origin.xyz,ray,halo,halo?0u:face_mask(i,uv),h);
     vec2 a=first?shade_volume(c,s,h,ray,halo):vec2(0.);
 #ifdef BODY_HALO
     int j=eye.draw.y;
     Shape body=scene.shapes[j];
     Hit k;
-    if (inside_bounds(j,uv) && hit_volume(body,eye.origin.xyz,ray,false,k)) {
+    if (inside_bounds(j,uv) && hit_volume(body,eye.origin.xyz,ray,false,face_mask(j,uv),k)) {
         vec2 b=shade_volume(c,body,k,ray,false);
         if (!first) return b;
         return farther(k.t,j,h.t,i) ? a+(1.-a.y)*b : b+(1.-b.y)*a;

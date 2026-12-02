@@ -6,7 +6,11 @@ layout(set = 0, binding = 0, std140) uniform Scene {
     Shape shapes[MAX_SURFACES];
     vec4 projected_bounds[MAX_SURFACES];
     Projection projections[MAX_PROJECTIONS];
-#ifdef HAS_CAMERA
+#if defined(HAS_CAMERA) || defined(COMPANION_FACE_GRID)
     vec4 camera_intrinsics, camera_distortion, camera_axes[3], camera_extent_eye, camera_gains;
+#endif
+#ifdef COMPANION_FACE_GRID
+    ivec4 face_grid_owner;
+    uvec4 face_cells[16];
 #endif
 } scene;
