@@ -15,6 +15,24 @@ layout(set=0,binding=3) uniform sampler2D original_focus;
 layout(location=0) out vec4 colour;
 bool inside(vec2 uv) { return all(greaterThanEqual(uv,vec2(0))) && all(lessThanEqual(uv,vec2(1))); }
 void main() {
+    vec3 grad_x[3],grad_y[3];
+    for (int c=0;c<3;c++){grad_x[c]=dFdx(focus_uv[c]);grad_y[c]=dFdy(focus_uv[c]);}
+    if ((warp.grid.w&24)!=0) {
+        ivec2 p=ivec2(gl_FragCoord.xy);
+        ivec2 low=ivec2(warp.grid.y&65535,int(uint(warp.grid.y)>>16));
+        ivec2 high=ivec2(warp.grid.z&65535,int(uint(warp.grid.z)>>16));
+        if (all(greaterThanEqual(p,low)) && all(lessThan(p,high))) {
+            if ((warp.grid.w&16)!=0) discard;
+            vec3 direct;
+            for(int c=0;c<3;c++) {
+                vec3 h=focus_uv[c];vec2 uv=h.xy/h.z;
+                float v=textureGrad(original_focus,uv,(grad_x[c].xy-uv*grad_x[c].z)/h.z,
+                                    (grad_y[c].xy-uv*grad_y[c].z)/h.z)[c];
+                direct[c]=premult_channel(v,1.,warp.grid.w);
+            }
+            colour=vec4(direct,1.);return;
+        }
+    }
     bool unity=dot(warp.delta.xyz,warp.delta.xyz)==0.;
     if (!unity && !inside(lens_uv[0]) && !inside(lens_uv[1]) && !inside(lens_uv[2])) {
         colour=vec4(0.,0.,0.,1.);
@@ -23,7 +41,7 @@ void main() {
     vec3 rgb;
     vec2 half_texel=.5/vec2(textureSize(history,0));
     for (int c=0;c<3;c++) {
-        vec3 h=focus_uv[c],dx=dFdx(h),dy=dFdy(h);
+        vec3 h=focus_uv[c],dx=grad_x[c],dy=grad_y[c];
         vec2 uv=h.xy/max(h.z,1.e-8);
         vec2 old=history_uv[c];
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,

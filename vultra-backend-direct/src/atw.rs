@@ -132,17 +132,11 @@ impl Drop for HistoryImage {
 // the focused window. A contiguous native strip spans the panel's whole width;
 // crop its rows and columns to the physical scissor instead. The two scan slots
 // own independent host-coherent index buffers and reuse matching crops.
-struct FocusFlight {
-    buffer: Buffer,
-    crops: Vec<[usize; 4]>,
-    ranges: Vec<(u32, u32)>,
-}
 struct FocusMesh {
-    gpu: Rc<Gpu>,
     base: u32,
     x: Vec<f32>,
     y: Vec<f32>,
-    slots: Vec<FocusFlight>,
+    slots: Vec<(Buffer, Option<[usize; 4]>, u32)>,
 }
 impl FocusMesh {
     fn new(gpu: &Rc<Gpu>, vertices: &[[f32; 8]], grid: [i32; 3]) -> Result<Self> {
@@ -152,26 +146,25 @@ impl FocusMesh {
         let n = (2 * cols + 2) * (rows - 1);
         let slots = (0..2)
             .map(|_| {
-                Ok(FocusFlight {
-                    buffer: Buffer::host(
+                Ok((
+                    Buffer::host(
                         gpu.clone(),
                         (4 * n) as u64,
                         vk::BufferUsageFlags::INDEX_BUFFER,
                     )?,
-                    crops: Vec::new(),
-                    ranges: Vec::new(),
-                })
+                    None,
+                    0,
+                ))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            gpu: gpu.clone(),
             base: base as u32,
             x,
             y,
             slots,
         })
     }
-    fn crop(&self, eye: &Eye, clip: vk::Rect2D) -> [usize; 4] {
+    fn indices(&mut self, index: usize, eye: &Eye, clip: vk::Rect2D) -> Result<(vk::Buffer, u32)> {
         let view = eye.viewport;
         let edges = |offset: i32, extent: u32, origin: i32, size: u32| {
             [
@@ -202,50 +195,24 @@ impl FocusMesh {
         };
         let [left, right] = crop(&self.x, a, b);
         let [top, bottom] = crop(&self.y, c, d);
-        [left, right, top, bottom]
-    }
-    fn indices(
-        &mut self,
-        index: usize,
-        eye: &Eye,
-        plan: &[(usize, vk::Rect2D)],
-    ) -> Result<(vk::Buffer, &[(u32, u32)])> {
-        let crops: Vec<_> = plan.iter().map(|(_, clip)| self.crop(eye, *clip)).collect();
-        let flight = &mut self.slots[index];
-        if crops != flight.crops {
+        let key = [left, right, top, bottom];
+        let (buffer, cached, count) = &mut self.slots[index];
+        if *cached != Some(key) {
             let cols = self.x.len() as u32;
-            let length: usize = crops
-                .iter()
-                .map(|&[l, r, t, b]| (b - t) * (2 * (r - l + 1) + 2))
-                .sum();
-            let mut strip = Vec::with_capacity(length);
-            flight.ranges.clear();
-            for &[left, right, top, bottom] in &crops {
-                let first = u32::try_from(strip.len())?;
-                for row in top..bottom {
-                    let start = self.base + row as u32 * cols;
-                    strip.push(start + left as u32);
-                    for col in left..=right {
-                        strip.extend([start + col as u32, start + cols + col as u32]);
-                    }
-                    strip.push(start + cols + right as u32);
+            let mut strip = Vec::with_capacity((bottom - top) * (2 * (right - left + 1) + 2));
+            for row in top..bottom {
+                let start = self.base + row as u32 * cols;
+                strip.push(start + left as u32);
+                for col in left..=right {
+                    strip.extend([start + col as u32, start + cols + col as u32]);
                 }
-                flight
-                    .ranges
-                    .push((first, u32::try_from(strip.len())? - first));
+                strip.push(start + cols + right as u32);
             }
-            let bytes = unsafe { bytes(&strip) };
-            if bytes.len() as u64 > flight.buffer.size {
-                flight.buffer = Buffer::host(
-                    self.gpu.clone(),
-                    bytes.len() as u64,
-                    vk::BufferUsageFlags::INDEX_BUFFER,
-                )?;
-            }
-            flight.buffer.write(bytes)?;
-            flight.crops = crops;
+            buffer.write(unsafe { bytes(&strip) })?;
+            *count = u32::try_from(strip.len())?;
+            *cached = Some(key);
         }
-        Ok((flight.buffer.handle, &flight.ranges))
+        Ok((buffer.handle, *count))
     }
 }
 pub(crate) struct Atw {
@@ -767,6 +734,66 @@ impl DirectRenderer {
                 u.right[3] = s.frame.size[0];
                 u.down[3] = s.frame.size[1];
             }
+            let clip = focus
+                .and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
+                .map(|r| r.0);
+            if let Some(clip) = clip {
+                let eroded = |old: vk::Rect2D| {
+                    let [l, r, t, b] = eye.fov;
+                    let xx = l.abs().max(r.abs());
+                    let yy = t.abs().max(b.abs());
+                    let angle = u.delta[..3].iter().map(|a| a * a).sum::<f32>().sqrt();
+                    let d = 2. * angle * (1. + xx * xx + yy * yy).sqrt();
+                    if d >= 1. {
+                        return None;
+                    }
+                    let shift = slope * d / (1. - d)
+                        * ((1. + xx) / (r - l).abs() + (1. + yy) / (b - t).abs());
+                    let mx = (shift * width).ceil() as u32 + 2;
+                    let my = (shift * height).ceil() as u32 + 2;
+                    if mx >= old.extent.width / 2 || my >= old.extent.height / 2 {
+                        return None;
+                    }
+                    let safe = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: old.offset.x + mx as i32,
+                            y: old.offset.y + my as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: old.extent.width - 2 * mx,
+                            height: old.extent.height - 2 * my,
+                        },
+                    };
+                    crate::intersect_scissor(safe, clip)
+                };
+                let hidden = source.clear[i].hidden.and_then(eroded);
+                let fast = source.clear[i].uncovered.and_then(eroded).and_then(|safe| {
+                    let current = self.grids[i].solid_scissor(eye, focus?, clip)?;
+                    crate::intersect_scissor(current, safe)
+                });
+                let area = |r: vk::Rect2D| u64::from(r.extent.width) * u64::from(r.extent.height);
+                let choice = fast
+                    .map(|r| (r, 8))
+                    .into_iter()
+                    .chain(hidden.map(|r| (r, 16)))
+                    .max_by_key(|(r, _)| area(*r));
+                if let Some((r, flag)) = choice {
+                    let left = r.offset.x;
+                    let top = r.offset.y;
+                    let right = left as i64 + i64::from(r.extent.width);
+                    let bottom = top as i64 + i64::from(r.extent.height);
+                    if left >= 0 && top >= 0 && right <= 65535 && bottom <= 65535 {
+                        u.grid[1] = left | (top << 16);
+                        u.grid[2] = right as i32 | ((bottom as i32) << 16);
+                        u.grid[3] |= flag;
+                        if flag == 8 {
+                            stats.focus_pixels[i] = area(r);
+                        } else {
+                            stats.hidden_pixels[i] = area(r);
+                        }
+                    }
+                }
+            }
             let offset = slot.stride * i as u64;
             slot.uniform
                 .write_at(offset as usize, unsafe { bytes(std::slice::from_ref(&u)) })?;
@@ -838,72 +865,10 @@ impl DirectRenderer {
                     stats.scan.submitted_indices += u64::from(count);
                 };
                 draw(21, rect, first, count);
-                let Some((clip, _, _)) =
-                    focus.and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
-                else {
-                    continue;
-                };
-                let eroded = |old: vk::Rect2D| {
-                    let [l, r, t, b] = eye.fov;
-                    let xx = l.abs().max(r.abs());
-                    let yy = t.abs().max(b.abs());
-                    let angle = u.delta[..3].iter().map(|a| a * a).sum::<f32>().sqrt();
-                    let d = 2. * angle * (1. + xx * xx + yy * yy).sqrt();
-                    if d >= 1. {
-                        return None;
-                    }
-                    let shift = slope * d / (1. - d)
-                        * ((1. + xx) / (r - l).abs() + (1. + yy) / (b - t).abs());
-                    let mx = (shift * width).ceil() as u32 + 2;
-                    let my = (shift * height).ceil() as u32 + 2;
-                    if mx >= old.extent.width / 2 || my >= old.extent.height / 2 {
-                        return None;
-                    }
-                    let safe = vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: old.offset.x + mx as i32,
-                            y: old.offset.y + my as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: old.extent.width - 2 * mx,
-                            height: old.extent.height - 2 * my,
-                        },
-                    };
-                    crate::intersect_scissor(safe, clip)
-                };
-                let hidden = source.clear[i].hidden.and_then(eroded);
-                if let Some(hidden) = hidden {
-                    stats.hidden_pixels[i] =
-                        u64::from(hidden.extent.width) * u64::from(hidden.extent.height);
-                }
-                let fast = source.clear[i].uncovered.and_then(eroded).and_then(|safe| {
-                    let current = self.grids[i].solid_scissor(eye, focus?, clip)?;
-                    crate::intersect_scissor(current, safe)
-                });
-                let mut plan = Vec::with_capacity(9);
-                let mut focus_region = |region: vk::Rect2D| {
-                    if let Some(core) = fast.and_then(|r| crate::intersect_scissor(region, r)) {
-                        stats.focus_pixels[i] +=
-                            u64::from(core.extent.width) * u64::from(core.extent.height);
-                        for edge in crate::outside_window(region, core, false) {
-                            plan.push((23, edge));
-                        }
-                        plan.push((24, core));
-                    } else {
-                        plan.push((23, region));
-                    }
-                };
-                if let Some(hidden) = hidden {
-                    for visible in crate::outside_window(clip, hidden, false) {
-                        focus_region(visible);
-                    }
-                } else {
-                    focus_region(clip);
-                }
-                let (buffer, ranges) = atw.focus_mesh[i].indices(flight, eye, &plan)?;
-                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
-                for ((pipe, rectangle), &(first, count)) in plan.into_iter().zip(ranges) {
-                    draw(pipe, rectangle, first, count);
+                if let Some(clip) = clip {
+                    let (buffer, count) = atw.focus_mesh[i].indices(flight, eye, clip)?;
+                    d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                    draw(23, clip, 0, count);
                 }
             }
         }
