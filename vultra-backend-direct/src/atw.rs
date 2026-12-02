@@ -137,6 +137,7 @@ struct FocusMesh {
     x: Vec<f32>,
     y: Vec<f32>,
     slots: Vec<(Buffer, Option<[usize; 4]>, u32)>,
+    backgrounds: Vec<(Buffer, Option<[usize; 5]>, u32)>,
 }
 impl FocusMesh {
     fn new(gpu: &Rc<Gpu>, vertices: &[[f32; 8]], grid: [i32; 3]) -> Result<Self> {
@@ -157,19 +158,34 @@ impl FocusMesh {
                 ))
             })
             .collect::<Result<_>>()?;
+        let backgrounds = (0..2)
+            .map(|_| {
+                Ok((
+                    Buffer::host(
+                        gpu.clone(),
+                        (4 * (2 * cols + 8) * (rows - 1)) as u64,
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                    )?,
+                    None,
+                    0,
+                ))
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
+            backgrounds,
             base: base as u32,
             x,
             y,
             slots,
         })
     }
-    fn indices(&mut self, index: usize, eye: &Eye, clip: vk::Rect2D) -> Result<(vk::Buffer, u32)> {
+    fn bounds(&self, eye: &Eye, clip: vk::Rect2D, inside: bool) -> [usize; 4] {
+        let guard = if inside { -1. } else { 1. };
         let view = eye.viewport;
         let edges = |offset: i32, extent: u32, origin: i32, size: u32| {
             [
-                2. * ((offset - origin) as f32 - 1.) / (size as f32) - 1.,
-                2. * ((offset - origin) as f32 + extent as f32 + 1.) / (size as f32) - 1.,
+                2. * ((offset - origin) as f32 - guard) / (size as f32) - 1.,
+                2. * ((offset - origin) as f32 + extent as f32 + guard) / (size as f32) - 1.,
             ]
         };
         let x = edges(
@@ -188,13 +204,67 @@ impl FocusMesh {
         let crop = |v: &[f32], m: f32, n: f32| {
             let lo = m * x[0] + n * y[0];
             let hi = m * x[1] + n * y[1];
-            [
-                v.partition_point(|&v| v < lo.min(hi)).saturating_sub(1),
-                v.partition_point(|&v| v <= lo.max(hi)).min(v.len() - 1),
-            ]
+            let first = v.partition_point(|&v| v < lo.min(hi));
+            let after = v.partition_point(|&v| v <= lo.max(hi));
+            if inside {
+                [first, after.saturating_sub(1)]
+            } else {
+                [first.saturating_sub(1), after.min(v.len() - 1)]
+            }
         };
         let [left, right] = crop(&self.x, a, b);
         let [top, bottom] = crop(&self.y, c, d);
+        [left, right, top, bottom]
+    }
+    fn background(
+        &mut self,
+        index: usize,
+        eye: &Eye,
+        clip: vk::Rect2D,
+        step: usize,
+    ) -> Result<Option<(vk::Buffer, u32)>> {
+        let [l, r, t, b] = self.bounds(eye, clip, true);
+        if r <= l + step || b <= t + step {
+            return Ok(None);
+        }
+        let key = [l, r, t, b, step];
+        let (buffer, cached, count) = &mut self.backgrounds[index];
+        if *cached != Some(key) {
+            let grid = |n| (0..n - 1).step_by(step).chain([n - 1]).collect::<Vec<_>>();
+            let xs = grid(self.x.len());
+            let ys = grid(self.y.len());
+            let left = xs.partition_point(|&x| x < l);
+            let right = xs.partition_point(|&x| x <= r).saturating_sub(1);
+            let cols = self.x.len() as u32;
+            let mut strip = Vec::with_capacity((2 * xs.len() + 8) * (ys.len() - 1));
+            for rows in ys.windows(2) {
+                let top = self.base + rows[0] as u32 * cols;
+                let bottom = self.base + rows[1] as u32 * cols;
+                let mut append = |xs: &[usize]| {
+                    if xs.len() < 2 {
+                        return;
+                    }
+                    strip.push(top + xs[0] as u32);
+                    for &x in xs {
+                        strip.extend([top + x as u32, bottom + x as u32]);
+                    }
+                    strip.push(bottom + xs[xs.len() - 1] as u32);
+                };
+                if rows[0] >= t && rows[1] <= b && left < right {
+                    append(&xs[..=left]);
+                    append(&xs[right..]);
+                } else {
+                    append(&xs);
+                }
+            }
+            *count = u32::try_from(strip.len())?;
+            buffer.write(unsafe { bytes(&strip) })?;
+            *cached = Some(key);
+        }
+        Ok(Some((buffer.handle, *count)))
+    }
+    fn indices(&mut self, index: usize, eye: &Eye, clip: vk::Rect2D) -> Result<(vk::Buffer, u32)> {
+        let [left, right, top, bottom] = self.bounds(eye, clip, false);
         let key = [left, right, top, bottom];
         let (buffer, cached, count) = &mut self.slots[index];
         if *cached != Some(key) {
@@ -825,7 +895,8 @@ impl DirectRenderer {
                 write(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&cache),
                 write(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&original),
             ];
-            let (first, count) = if u.delta[..3].iter().map(|v| v * v).sum::<f32>() > 0.0019 {
+            let dense = u.delta[..3].iter().map(|v| v * v).sum::<f32>() > 0.0019;
+            let (first, count) = if dense {
                 self.panel_ranges.as_ref().expect("validated regular mesh")[i].full()
             } else {
                 self.atw_periphery[i]
@@ -864,7 +935,19 @@ impl DirectRenderer {
                     stats.scan.optical_draws += 1;
                     stats.scan.submitted_indices += u64::from(count);
                 };
-                draw(21, rect, first, count);
+                // Every fragment of the focus draw writes a final colour unless
+                // a certified hidden rectangle reads the already drawn background.
+                let outside = if let Some(clip) = clip.filter(|_| u.grid[3] & 16 == 0) {
+                    atw.focus_mesh[i].background(flight, eye, clip, if dense { 1 } else { 4 })?
+                } else {
+                    None
+                };
+                if let Some((buffer, count)) = outside {
+                    d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                    draw(21, rect, 0, count);
+                } else {
+                    draw(21, rect, first, count);
+                }
                 if let Some(clip) = clip {
                     let (buffer, count) = atw.focus_mesh[i].indices(flight, eye, clip)?;
                     d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
