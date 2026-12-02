@@ -2,7 +2,7 @@ Source: xr-shell
 Section: x11
 Priority: optional
 Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
-Build-Depends: debhelper-compat (= 13), cargo (>= 1.89), rustc (>= 1.89), glslang-tools, librust-xr-spatial-kit-dev (>= 0.2.6)
+Build-Depends: debhelper-compat (= 13), python3:native, cargo (>= 1.89), rustc (>= 1.89), glslang-tools, librust-xr-spatial-kit-dev (>= 0.2.6)
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 

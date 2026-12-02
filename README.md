@@ -41,3 +41,34 @@ cargo test --offline --locked -p vultra-backend-wivrn --features vaapi --test ho
 
 NV12 carries the composited color image. Remote passthrough additionally requires
 alpha and view metadata negotiated by the streaming runtime.
+
+## Direct scanout and release verification
+
+On a KMS target, `xr-shell-direct --atw` enables the experimental scanout
+scheduler. It late-latches real tracked eyes and samples the most recent
+completed, optically distorted panel. Expensive updates can render in bands
+using one fixed set of poses and layer leases. A new panel becomes available
+after its last band completes. The reading window samples its original pixels
+where its coverage permits. `--openxr-clients` starts the display owner's IPC
+service for applications sharing its private runtime directory.
+
+The Debian build fingerprints the Direct compiler, shader inputs and variant
+table before Cargo runs. It independently recompiles every Direct SPIR-V
+module and checks its bytes in the shipped ELF. For a standalone ARM64 build
+in the configured offline cross environment, use the same verification:
+
+```sh
+export VULTRA_DIRECT_SHADER_INPUTS="$(python3 vultra-backend-direct/verify-shaders.py --fingerprint)"
+cargo build --offline --locked --release --target aarch64-unknown-linux-gnu --bin xr-shell-direct
+python3 vultra-backend-direct/verify-shaders.py \
+  "${CARGO_TARGET_DIR:?}/aarch64-unknown-linux-gnu/release/xr-shell-direct" \
+  --report direct-shaders.json
+```
+
+`DIRECT_ATW` reports source and scan frame identity, tracker sample and
+physical VBlank counters. `DIRECT_ATW_BAND` reports generation completeness.
+Capture runs can set `VULTRA_ATW_CAPTURE_DIR` to an existing private directory
+and place `scene`, `warp` or `warp 0.5` in its `request` file. The angular
+threshold is in degrees of measured relative rotation. After retirement, the
+capture contains the native pre-present panel and its pose metadata. Keep
+captures private and use separate runs for timing.

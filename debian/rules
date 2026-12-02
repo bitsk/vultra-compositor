@@ -13,7 +13,8 @@ XR_CARGO_TARGET_DIR ?= $(CURDIR)/target
 XR_CARGO_BINARY_DIR = $(abspath $(XR_CARGO_TARGET_DIR))/$(if $(XR_CARGO_TARGET),$(XR_CARGO_TARGET)/)release
 
 override_dh_auto_build-arch:
-	CARGO_TARGET_DIR="$(XR_CARGO_TARGET_DIR)" cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --offline --locked --release $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
+	VULTRA_DIRECT_SHADER_INPUTS="$$(python3 vultra-backend-direct/verify-shaders.py --fingerprint)" CARGO_TARGET_DIR="$(XR_CARGO_TARGET_DIR)" cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --offline --locked --release $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
+	python3 vultra-backend-direct/verify-shaders.py "$(XR_CARGO_BINARY_DIR)/xr-shell-direct"
 ifneq ($(XR_CARGO_BINARY_DIR),$(CURDIR)/target/release)
 	mkdir -p target/release
 	cp "$(XR_CARGO_BINARY_DIR)/xr-shell" "$(XR_CARGO_BINARY_DIR)/xr-shellctl" "$(XR_CARGO_BINARY_DIR)/xr-shell-direct" target/release/

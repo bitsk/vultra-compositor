@@ -1,0 +1,42 @@
+# output source [glslang preprocessor flags]
+mesh.spv mesh.vert -DSKY_ONLY
+camera-mesh.spv mesh.vert -DHAS_CAMERA
+panorama-mesh.spv mesh.vert -DHAS_PANORAMA
+layer-mesh.spv mesh.vert -DLAYER_DRAW
+planar-mesh.spv mesh.vert -DLAYER_DRAW -DPLANAR_DRAW
+projection-mesh.spv mesh.vert -DLAYER_DRAW -DPROJECTION_DRAW
+sky.spv sky.frag
+panorama-sky.spv sky.frag -DHAS_PANORAMA
+camera-sky.spv sky.frag -DHAS_CAMERA
+sky-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW
+sky-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT
+panorama-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW -DHAS_PANORAMA
+panorama-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_PANORAMA
+camera-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW -DHAS_CAMERA
+camera-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_CAMERA
+window.spv layer.frag -DTEXTURE_INPUT
+flat-window.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW
+planar-band-mesh.spv mesh.vert -DLAYER_DRAW -DPLANAR_DRAW -DDEPTH_BAND
+fused-planar.spv layer.frag -DFUSED_PROJECTION -DPLANAR_DRAW -DHAS_DEPTH -DTEXTURE_INPUT
+projection-with-sky.spv layer.frag -DFUSED_PROJECTION -DWINDOW_BACKDROP -DPLANAR_DRAW -DHAS_DEPTH -DTEXTURE_INPUT
+atw-mesh.spv atw.vert
+atw-colour.spv atw.frag
+atw-background.spv atw_background.frag
+atw-focus-colour.spv atw_focus.frag
+atw-focus-only.spv atw.vert -DFOCUS_OVERLAY -DFOCUS_ONLY
+atw-focus-mesh.spv atw.vert -DFOCUS_OVERLAY
+opaque-core.spv opaque_core.frag
+opaque-core-mesh.spv mesh.vert -DOPAQUE_CORE -DPLANAR_DRAW -DLAYER_DRAW
+glass.spv layer.frag -DPLAIN_GLASS
+body-only.spv companion.frag
+body-halo.spv companion.frag -DBODY_HALO
+planar-window.spv layer.frag -DTEXTURE_INPUT -DPLANAR_DRAW
+rank-window.spv layer.frag -DTEXTURE_INPUT -DCHECK_RANK
+rank-glass.spv layer.frag -DCHECK_RANK
+planar-band.spv layer.frag -DTEXTURE_INPUT -DPLANAR_DRAW -DDEPTH_BAND -DHAS_DEPTH
+depth-window.spv layer.frag -DTEXTURE_INPUT -DCHECK_RANK -DHAS_DEPTH
+depth-glass.spv layer.frag -DCHECK_RANK -DHAS_DEPTH
+band-window.spv layer.frag -DTEXTURE_INPUT -DHAS_DEPTH -DDEPTH_BAND
+band-glass.spv layer.frag -DHAS_DEPTH -DDEPTH_BAND
+projection.spv layer.frag -DTEXTURE_INPUT -DPROJECTION_DRAW
+rank-projection.spv layer.frag -DTEXTURE_INPUT -DCHECK_RANK -DHAS_DEPTH -DPROJECTION_DRAW
