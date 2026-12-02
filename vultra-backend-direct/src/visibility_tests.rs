@@ -614,6 +614,23 @@ fn export_gtk_optical_occlusion() {
         let mut draws = Vec::new();
         let mut covers = Vec::new();
         let mut stats = VisibilityStats::default();
+        if std::env::var_os("GTK_OPTICS_SKY").is_some() {
+            let (first, count) = rows.full();
+            draws.push(OpticalDraw {
+                pipeline: 0,
+                core: None,
+                set: vk::DescriptorSet::null(),
+                offset: 0,
+                params: [2, -1, 0, -1],
+                scissor: eye.viewport,
+                first,
+                count,
+            });
+            stats.optical_draws += 1;
+            stats.submitted_indices += u64::from(count);
+            stats.sky_pixels[e] =
+                u64::from(eye.viewport.extent.width) * u64::from(eye.viewport.extent.height);
+        }
         for i in [1, 0] {
             let (scissor, first, count) = grid.surface_mesh(&eye, shapes[i].frame).unwrap();
             if let Some(r) = grid.solid_scissor(&eye, &shapes[i], scissor) {
