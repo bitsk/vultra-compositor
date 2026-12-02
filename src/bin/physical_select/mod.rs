@@ -57,6 +57,7 @@ impl Seat {
         desktop: &mut Desktop,
         samples: [Option<ControllerRay>; 2],
     ) -> Result<()> {
+        let samples = samples.map(|sample| sample.filter(|ray| ray.controls_valid != 0));
         let available = samples.iter().any(Option::is_some);
         if available != self.attached {
             if available {

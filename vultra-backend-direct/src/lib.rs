@@ -5,6 +5,7 @@ mod atw_capture;
 mod atw_optics;
 mod backend;
 mod companion;
+mod controllers;
 mod native;
 mod optical_indices;
 mod optical_occlusion;

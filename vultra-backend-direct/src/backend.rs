@@ -49,6 +49,11 @@ struct SceneJob {
 
 pub struct Backend {
     display: Rc<Display>,
+    controllers: Option<crate::controllers::Controllers>,
+    atlas: Option<crate::atw::OpticalAtlas>,
+    pub controller_visuals: u8,
+    pub controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
+    last_hand_mask: u8,
     atw: Option<Atw>,
     job: Option<SceneJob>,
     projection_budget: crate::projection_budget::ProjectionBudget,
@@ -166,6 +171,14 @@ impl Backend {
         let camera = camera_path
             .map(|path| crate::qsp1::Camera::open(&display, Rc::clone(&gpu), path))
             .transpose()?;
+        let atlas = (display.atw || !host_keyboard_pointer)
+            .then(|| crate::atw::OpticalAtlas::new(&gpu, &display)).transpose()?;
+        let controllers = if host_keyboard_pointer {
+            None
+        } else {
+            Some(crate::controllers::Controllers::new(Rc::clone(&gpu), display.controller_pass()?,
+                atlas.as_ref().unwrap().optics())?)
+        };
         let atw = display.atw.then(|| Atw::new(&gpu, &display)).transpose()?;
         Ok(Self {
             capture: if atw.is_some() {
@@ -173,6 +186,7 @@ impl Backend {
             } else {
                 None
             },
+            controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0,
             atw,
             job: None,
             projection_budget: Default::default(),
@@ -458,8 +472,8 @@ impl Backend {
         if let Some(c) = &mut self.capture {
             c.retire(slot)?;
         }
-        if let Some(atw) = &mut self.atw {
-            atw.upload_optics(f.cmd);
+        if let Some(atlas) = &mut self.atlas {
+            atlas.upload_optics(f.cmd);
         }
         self.sampled[slot].clear();
         self.tiles.retire(slot);
@@ -565,6 +579,12 @@ impl Backend {
         let begin = |overwrite| begin_area(overwrite, panel);
         let (mut flags, poses) = self.display.latch()?;
         let mut scan_poses = poses;
+        let read_hands = || std::array::from_fn(|side| {
+            (poses.is_some() && self.controllers.is_some() && self.controller_visuals != 0)
+                .then(|| self.display.controller_ray(side as u32)).flatten()
+        });
+        let mut hands: [Option<super::ControllerRay>; 2] = read_hands();
+        let mut hands_in_scan = false;
         let mut latch_ns = timeline::now();
         // The acquisition path checked freshness at decode. The scanout target
         // can be later, especially if the application missed a display period.
@@ -799,9 +819,12 @@ impl Backend {
                     status.tracker_packets = sample.tracker_packets;
                 }
                 let latest_eyes = self.eyes(warp_pose);
-                begin(true);
+                hands = read_hands();
+                hands_in_scan = hands.iter().any(Option::is_some);
+                begin(!hands_in_scan);
                 warp_stats = self.renderer.warp(
                     f.cmd, slot, &latest_eyes, old, view, self.atw.as_mut().unwrap(),
+                    self.atlas.as_ref().unwrap(), usize::from(!hands_in_scan),
                     focus.as_ref(), panorama, &theme, extent,
                 )?;
                 warped = Some(old);
@@ -837,14 +860,45 @@ impl Backend {
             self.last_head = None;
             (crate::VisibilityStats::default(), None)
         };
+        let visible_hands = hands.iter().enumerate().fold(0u8, |mask, (i,h)| mask | (u8::from(h.is_some()) << i));
+        let controller_eyes = scan_poses.map(|poses| self.eyes(poses));
+        let draw_hands = || {
+            if let (Some(controller), Some(eyes)) = (&self.controllers, &controller_eyes) {
+                controller.draw(device, f.cmd, eyes, &hands, self.controller_visuals, &self.controller_hits);
+            }
+        };
+        if hands_in_scan { draw_hands(); }
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
-        if let (Some(atw), Some(scan)) = (&mut self.atw, &scan) {
+        if let (Some(atw), Some(scan), Some(src)) = (&mut self.atw, &scan, fresh) {
+            atw.copy(f.cmd, scan.image, src, f.id, panel, true);
+        }
+        if visible_hands != 0 && !hands_in_scan {
+            // Native history has already been captured clean. Load scanout colour
+            // and clear its transient depth for late tracked geometry only.
+            let controller = self.controllers.as_ref().unwrap();
+            let info = vk::RenderPassBeginInfo::default().render_pass(controller.pass)
+                .framebuffer(f.framebuffer).render_area(panel).clear_values(&clear);
+            unsafe {
+                device.cmd_pipeline_barrier(f.cmd, vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)], &[], &[]);
+                device.cmd_begin_render_pass(f.cmd, &info, vk::SubpassContents::INLINE);
+            }
+            draw_hands();
+            unsafe { device.cmd_end_render_pass(f.cmd); }
+        }
+        if visible_hands != self.last_hand_mask || (visible_hands != 0 && self.frames % 72 == 0) {
+            eprintln!("DIRECT_CONTROLLERS frame={} hands={} visuals={} stereo={} path={}",
+                f.id,visible_hands,self.controller_visuals, if visible_hands != 0 {2} else {0},
+                if hands_in_scan {"warp"} else {"native"});
+            self.last_hand_mask = visible_hands;
+        }
+        if let Some(scan) = &scan {
             if projection_band.is_some() || (warped.is_some() && band_report.is_none()) {
                 self.projection_budget.submitted(f.id, projection_band);
             }
-            if let Some(src) = fresh {
-                atw.copy(f.cmd, scan.image, src, f.id, panel, true);
-            }
+
             if let Some((source, band, count)) = band_report {
                 eprintln!(
                     "DIRECT_ATW_BAND scan={} source={} band={} total={} published={}",

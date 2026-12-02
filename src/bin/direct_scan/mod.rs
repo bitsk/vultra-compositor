@@ -30,6 +30,8 @@ struct Pixels {
 }
 struct Snapshot {
     aether_revision: u64,
+    visuals: u8,
+    controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
     geometry: Vec<Geometry>,
     pixels: Option<Vec<Pixels>>,
     focus: Option<String>,
@@ -201,6 +203,11 @@ fn produce(
         });
         let scene = Snapshot {
             aether_revision: d.aether_revision(),
+            visuals: if o.replay.is_none() { d.controller_visuals } else { 0 },
+            controller_hits: std::array::from_fn(|i| {
+                let ray = fb.rays[i]?;
+                d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
+            }),
             geometry: snapshot,
             pixels,
             focus: d.focus_quad_window().map(str::to_owned),
@@ -324,6 +331,8 @@ pub(super) fn run(
                     backend.restore_aether(&input, scene.generated);
                     restored = scene.restore;
                 }
+                backend.controller_visuals = scene.visuals;
+                backend.controller_hits = scene.controller_hits;
                 backend.prepare_scan(scene.focus.as_deref(), ready, revision);
                 if let Some(block) = scene.generated {
                     backend.present_with_aether(&input, block)?;

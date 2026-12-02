@@ -335,6 +335,11 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 backend.restore_aether(&scene, generated);
                 restore_serial = current_restore_serial;
             }
+            backend.controller_visuals = d.controller_visuals;
+            backend.controller_hits = std::array::from_fn(|i| {
+                let ray = display.controller_ray(i as u32)?;
+                d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
+            });
             backend.prepare_scan(d.focus_quad_window(), true, backend.frames);
             if let Some(block) = generated {
                 backend.present_with_aether(&scene, block)?;

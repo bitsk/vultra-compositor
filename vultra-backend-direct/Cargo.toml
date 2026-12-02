@@ -14,3 +14,5 @@ vultra-compositor = { path = "../vultra-compositor" }
 xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
 xr-agent-avatar = { path = "../../xr-agent-avatar" }
 libloading = "=0.8.9"
+xr-input-avatars = { path = "../../xr-input-avatars" }
+openxr = "=0.22.0"

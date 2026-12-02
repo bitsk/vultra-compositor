@@ -59,7 +59,7 @@ pub struct Frame {
     pub period_ns: i64,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Pose {
     pub rotation: [f32; 4],
     pub position: [f32; 3],
@@ -73,6 +73,9 @@ pub struct ControllerRay {
     pub origin: [f32; 3],
     pub direction: [f32; 3],
     pub trigger: f32,
+    pub grip: Pose,
+    pub aim_orientation: [f32; 4],
+    pub controls_valid: u32,
 }
 
 type Handle = *mut c_void;
@@ -162,7 +165,7 @@ impl Display {
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
             let close = *lib.get(b"vultra_direct_close\0")?;
-            let read_controller = *lib.get(b"vultra_direct_read_controller\0")?;
+            let read_controller = *lib.get(b"vultra_direct_read_controller_state\0")?;
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -247,6 +250,13 @@ impl Display {
         let mut sample = ControllerRay::default();
         let valid = unsafe { (self.read_controller)(self.handle, side, &mut sample) };
         (valid == 1).then_some(sample)
+    }
+
+    pub(crate) fn controller_pass(&self) -> Result<vk::RenderPass> {
+        unsafe {
+            let get = self._lib.get::<unsafe extern "C" fn(Handle) -> vk::RenderPass>(b"vultra_direct_controller_pass\0")?;
+            Ok(get(self.handle))
+        }
     }
 
     pub fn xcb_window(&self) -> Result<u32> {

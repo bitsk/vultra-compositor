@@ -332,34 +332,18 @@ pub(crate) struct Atw {
     focus_mesh: [FocusMesh; 2],
     next: usize,
     pub grid: [[i32; 3]; 2],
+    pub last_scene_gpu_ns: u64,
+}
+pub(crate) struct OpticalAtlas {
     lut: HistoryImage,
     staging: Buffer,
     uploaded: bool,
     sampler: vk::Sampler,
-    pub last_scene_gpu_ns: u64,
-    pub slope: f32,
+    slope: f32,
 }
-impl Atw {
+impl OpticalAtlas {
     pub fn new(gpu: &Rc<Gpu>, display: &Display) -> Result<Self> {
         let (vertices, indices) = display.mesh();
-        let mut grid = [[0; 3]; 2];
-        for (i, o) in display.info.eyes.iter().enumerate() {
-            let strip = &indices[o.first_index as usize..(o.first_index + o.index_count) as usize];
-            ensure!(
-                crate::optical_indices::covers_viewport(vertices, strip, o.rotation),
-                "ATW requires the calibrated rectangular native RGB mesh"
-            );
-            let cols = strip[2] - strip[0];
-            grid[i] = [
-                strip[0] as i32,
-                cols as i32,
-                1 + (strip.len() as i32 / (2 * cols as i32 + 2)),
-            ];
-        }
-        let extent = display.info.extent;
-        let images = (0..3)
-            .map(|_| HistoryImage::new(gpu, extent, display.info.format))
-            .collect::<Result<_>>()?;
         let lut_extent = vk::Extent2D {
             width: DIM as u32,
             height: DIM as u32 * 6,
@@ -388,21 +372,7 @@ impl Atw {
                 None,
             )?
         };
-        Ok(Self {
-            focus_mesh: [
-                FocusMesh::new(gpu, vertices, grid[0])?,
-                FocusMesh::new(gpu, vertices, grid[1])?,
-            ],
-            lut,
-            staging,
-            sampler,
-            uploaded: false,
-            images,
-            next: 0,
-            grid,
-            last_scene_gpu_ns: 0,
-            slope,
-        })
+        Ok(Self { lut, staging, sampler, uploaded: false, slope })
     }
     pub fn texture(&self, view: vk::ImageView) -> Texture {
         Texture {
@@ -479,6 +449,39 @@ impl Atw {
             );
         }
         self.uploaded = true;
+    }
+}
+impl Atw {
+    pub fn new(gpu: &Rc<Gpu>, display: &Display) -> Result<Self> {
+        let (vertices, indices) = display.mesh();
+        let mut grid = [[0; 3]; 2];
+        for (i, o) in display.info.eyes.iter().enumerate() {
+            let strip = &indices[o.first_index as usize..(o.first_index + o.index_count) as usize];
+            ensure!(
+                crate::optical_indices::covers_viewport(vertices, strip, o.rotation),
+                "ATW requires the calibrated rectangular native RGB mesh"
+            );
+            let cols = strip[2] - strip[0];
+            grid[i] = [
+                strip[0] as i32,
+                cols as i32,
+                1 + (strip.len() as i32 / (2 * cols as i32 + 2)),
+            ];
+        }
+        let extent = display.info.extent;
+        let images = (0..3)
+            .map(|_| HistoryImage::new(gpu, extent, display.info.format))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            focus_mesh: [
+                FocusMesh::new(gpu, vertices, grid[0])?,
+                FocusMesh::new(gpu, vertices, grid[1])?,
+            ],
+            images,
+            next: 0,
+            grid,
+            last_scene_gpu_ns: 0,
+        })
     }
     pub fn invalidate(&mut self) {
         for image in &mut self.images {
@@ -628,7 +631,7 @@ impl Atw {
         }
     }
 }
-impl Drop for Atw {
+impl Drop for OpticalAtlas {
     fn drop(&mut self) {
         unsafe { self.lut.gpu.device.destroy_sampler(self.sampler, None) }
     }
@@ -783,6 +786,8 @@ impl DirectRenderer {
         source: Source,
         view: vk::ImageView,
         atw: &mut Atw,
+        atlas: &OpticalAtlas,
+        pass_index: usize,
         focus: Option<&Surface>,
         panorama: Option<Panorama>,
         theme: &crate::AetherUniformBlock,
@@ -791,9 +796,9 @@ impl DirectRenderer {
         let mut stats = WarpStats::default();
         stats.scan.overwrites_panel = true;
         let slot = &self.warp_slots[flight];
-        let history = atw.texture(view);
-        let optics = atw.optics();
-        let slope = atw.slope;
+        let history = atlas.texture(view);
+        let optics = atlas.optics();
+        let slope = atlas.slope;
         let grid = atw.grid;
         let d = &self.graphics.gpu.device;
         let layouts = [self.graphics.descriptors; 2];
@@ -808,7 +813,7 @@ impl DirectRenderer {
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.graphics.pipelines[1][21],
+                self.graphics.pipelines[pass_index][21],
             );
             d.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle], &[0]);
             d.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
@@ -981,7 +986,7 @@ impl DirectRenderer {
                     d.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
-                        self.graphics.pipelines[1][pipe],
+                        self.graphics.pipelines[pass_index][pipe],
                     );
                     d.cmd_set_scissor(cmd, 0, &[clip]);
                     d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
