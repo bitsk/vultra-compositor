@@ -25,13 +25,25 @@ impl Meshes {
         let mut lanes = vec![[0.; 4]];
         let mut roots = [0; 6];
         for model in Model::ALL {
-            let model_vertices = mesh::vertices(model);
-            let mut model_triangles: Vec<Triangle> = model_vertices
-                .chunks_exact(3)
-                .map(|triangle| [triangle[0], triangle[1], triangle[2]])
-                .collect();
             roots[model as usize] = lanes.len() as u32;
-            build(&mut lanes, &mut triangles, &mut model_triangles);
+            match model {
+                Model::Halo => pack_halo(&mut lanes),
+                Model::Porcelain => {
+                    // Each original component is convex inside its analytic ellipsoid.
+                    // A matching bound leads to the original triangles and materials.
+                    let start = lanes.len();
+                    lanes[0][1] = start as f32;
+                    lanes[0][2] = mesh::PORCELAIN_PARTS.len() as f32;
+                    lanes.resize(start + 2 * mesh::PORCELAIN_PARTS.len(), [0.; 4]);
+                    for (i, part) in mesh::PORCELAIN_PARTS.iter().enumerate() {
+                        lanes[start + i * 2] = crate::scene::lane(part.center, lanes.len() as f32);
+                        lanes[start + i * 2 + 1] =
+                            crate::scene::lane(part.axes.map(f32::recip), 0.);
+                        pack_bvh(&mut lanes, &mut triangles, part.vertices());
+                    }
+                }
+                _ => pack_bvh(&mut lanes, &mut triangles, mesh::vertices(model)),
+            }
         }
         lanes[0][0] = lanes.len() as f32;
         for triangle in triangles {
@@ -113,6 +125,33 @@ impl Meshes {
             },
         }
     }
+}
+
+// Store the original inner and outer points, including the distinct final
+// seam vertices. The shader only needs the two triangles of the hit sector.
+fn pack_halo(lanes: &mut Vec<Lane>) {
+    let inner_apothem =
+        mesh::HALO_INNER_RADIUS * (std::f32::consts::PI / mesh::HALO_SECTORS as f32).cos();
+    lanes.push([
+        mesh::HALO_PLANE_Z,
+        inner_apothem,
+        mesh::HALO_OUTER_RADIUS,
+        mesh::HALO_SECTORS as f32,
+    ]);
+    let vertices = mesh::vertices(Model::Halo);
+    for pair in vertices.chunks_exact(6) {
+        lanes.push([pair[0][0], pair[0][1], pair[5][0], pair[5][1]]);
+    }
+    let end = &vertices[vertices.len() - 6..];
+    lanes.push([end[1][0], end[1][1], end[2][0], end[2][1]]);
+}
+
+fn pack_bvh(lanes: &mut Vec<Lane>, triangles: &mut Vec<Triangle>, vertices: Vec<Vertex>) {
+    let mut items: Vec<_> = vertices
+        .chunks_exact(3)
+        .map(|triangle| [triangle[0], triangle[1], triangle[2]])
+        .collect();
+    build(lanes, triangles, &mut items);
 }
 
 fn build(lanes: &mut Vec<Lane>, triangles: &mut Vec<Triangle>, items: &mut [Triangle]) {
