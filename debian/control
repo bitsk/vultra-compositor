@@ -19,7 +19,7 @@ Description: Vultra spatial compositor for the HyperSpace XR desktop
 
 Package: xr-shell-direct
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, xr-monado-direct (>= 25.0.0+xr32~lumen5), libvulkan1
+Depends: ${shlibs:Depends}, ${misc:Depends}, xr-monado-direct (>= 25.0.0+xr32~lumen6), libvulkan1
 Breaks: xr-runtime-passthrough (<< 25.0.0+xr32~lumen4+mix2)
 Recommends: xr-environment-aether
 Description: single-pass direct-display HyperSpace desktop

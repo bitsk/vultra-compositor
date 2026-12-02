@@ -76,6 +76,12 @@ pub struct ControllerRay {
     pub grip: Pose,
     pub aim_orientation: [f32; 4],
     pub controls_valid: u32,
+    pub squeeze: f32,
+    pub stick: [f32; 2],
+    pub secondary: u32,
+    pub thumb_click: u32,
+    pub back: u32,
+    pub stick_valid: u32,
 }
 
 type Handle = *mut c_void;
@@ -136,7 +142,7 @@ pub struct Display {
     close: Close,
     projections: std::cell::OnceCell<GetProjections>,
     _stats: Arc<ValidationStats>,
-    read_controller: unsafe extern "C" fn(Handle, u32, *mut ControllerRay) -> i32,
+    read_controller: unsafe extern "C" fn(Handle, u32, u32, *mut ControllerRay) -> i32,
     _lib: Library,
 }
 
@@ -165,7 +171,7 @@ impl Display {
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
             let close = *lib.get(b"vultra_direct_close\0")?;
-            let read_controller = *lib.get(b"vultra_direct_read_controller_state\0")?;
+            let read_controller = *lib.get(b"vultra_direct_read_controller_actions\0")?;
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -248,7 +254,7 @@ impl Display {
     }
     pub fn controller_ray(&self, side: u32) -> Option<ControllerRay> {
         let mut sample = ControllerRay::default();
-        let valid = unsafe { (self.read_controller)(self.handle, side, &mut sample) };
+        let valid = unsafe { (self.read_controller)(self.handle, side, size_of::<ControllerRay>() as u32, &mut sample) };
         (valid == 1).then_some(sample)
     }
 

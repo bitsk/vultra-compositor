@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::controller_actions::{ButtonGate, SOURCES, route_pointer, route_stick, stick_curve};
 use anyhow::Result;
 use hyperspace_wm::desktop::Desktop;
 use vultra_backend_direct::{ControllerRay, Display};
@@ -6,59 +7,49 @@ use vultra_backend_direct::{ControllerRay, Display};
 #[derive(Default)]
 struct Hand {
     expires_ns: u64,
-    armed: bool,
-    pressed: bool,
+    buttons: ButtonGate,
+    back_released: bool,
 }
 
-impl Hand {
-    fn phase(&mut self, trigger: f32) -> &'static str {
-        if !self.armed {
-            self.armed = trigger <= 0.35;
-            return "hover";
-        }
-        match (self.pressed, trigger) {
-            (false, t) if t >= 0.65 => {
-                self.pressed = true;
-                "press"
-            }
-            (true, t) if t <= 0.35 => {
-                self.pressed = false;
-                "release"
-            }
-            (true, _) => "drag",
-            _ => "hover",
-        }
-    }
-}
+pub(super) type Samples = [Option<ControllerRay>; 2];
 
 #[derive(Default)]
-pub struct Seat {
+pub(super) struct Seat {
     hands: [Hand; 2],
     attached: bool,
+    last_scan: Option<u64>,
 }
 
 impl Seat {
-    pub fn poll(
+    pub(super) fn poll(
         &mut self,
         display: &Display,
         desktop: &mut Desktop,
         head_valid: bool,
     ) -> Result<()> {
-        let samples: [Option<ControllerRay>; 2] = std::array::from_fn(|i| {
+        let now = vultra_compositor::timeline::now() as u64;
+        let samples = std::array::from_fn(|i| {
             head_valid
                 .then(|| display.controller_ray(i as u32))
                 .flatten()
         });
-        self.poll_samples(desktop, samples)
+        self.poll_samples(desktop, now, samples)
     }
 
-    pub fn poll_samples(
+    pub(super) fn poll_samples(
         &mut self,
         desktop: &mut Desktop,
-        samples: [Option<ControllerRay>; 2],
+        at: u64,
+        samples: Samples,
     ) -> Result<()> {
-        let samples = samples.map(|sample| sample.filter(|ray| ray.controls_valid != 0));
-        let available = samples.iter().any(Option::is_some);
+        let dt = self
+            .last_scan
+            .replace(at)
+            .map_or(0., |t| (at.saturating_sub(t) as f32 * 1e-9).min(0.1));
+        let now = vultra_compositor::timeline::now() as u64;
+        let samples =
+            samples.map(|sample| sample.filter(|r| desktop.focused && r.expires_ns > now));
+        let available = samples.iter().flatten().any(|r| r.controls_valid != 0);
         if available != self.attached {
             if available {
                 desktop.attach_trusted_controller_seat();
@@ -68,46 +59,90 @@ impl Seat {
             self.attached = available;
             eprintln!("DIRECT_PHYSICAL_SEAT available={available}");
         }
-        for (side, sample) in samples.into_iter().enumerate() {
-            let source = ["controller_ray:left", "controller_ray:right"][side];
-            let hand = &mut self.hands[side];
-            if hand.expires_ns != 0 && sample.is_none_or(|ray| ray.received_ns >= hand.expires_ns) {
-                desktop.cancel_pointer(source, "physical input expired");
+        let mut back = false;
+        for (i, sample) in samples.iter().enumerate() {
+            let hand = &mut self.hands[i];
+            if hand.expires_ns != 0
+                && sample.is_none_or(|r| r.received_ns >= hand.expires_ns || r.controls_valid == 0)
+            {
+                desktop.cancel_pointer(SOURCES[i], "physical controls expired");
                 *hand = Hand::default();
             }
-            if let Some(ray) = sample {
+            if let Some(ray) = sample.filter(|r| r.controls_valid != 0) {
                 hand.expires_ns = ray.expires_ns;
-                let phase = hand.phase(ray.trigger);
-                if desktop
-                    .ray_controller_select(ray.origin, ray.direction, phase, source)
-                    .is_err()
+                back |= hand.back_released && ray.back != 0;
+                hand.back_released = ray.back == 0;
+            }
+        }
+        if back {
+            for (i, hand) in self.hands.iter_mut().enumerate() {
+                desktop.cancel_pointer(SOURCES[i], "controller back");
+                hand.buttons.cancel();
+            }
+            if !desktop.physical_approval_pending() {
+                if let Err(e) = desktop.controller_back() {
+                    eprintln!("DIRECT_BACK_ERROR {e:#}");
+                }
+            }
+            return Ok(());
+        }
+        for (i, sample) in samples.into_iter().enumerate() {
+            let Some(ray) = sample else {
+                continue;
+            };
+            let hand = &mut self.hands[i];
+            let values = if ray.controls_valid != 0 {
+                [
+                    ray.trigger,
+                    ray.squeeze,
+                    f32::from(ray.secondary != 0),
+                    f32::from(ray.thumb_click != 0),
+                ]
+            } else {
+                [f32::NAN; 4]
+            };
+            let (channel, phase) = hand.buttons.sample(values);
+            let modal = desktop.physical_approval_pending();
+            let source = SOURCES[i];
+            let stick = if ray.stick_valid != 0 && !modal {
+                ray.stick
+            } else {
+                [0.; 2]
+            };
+            let v = stick_curve(stick);
+            let grabbing = !modal && desktop.grab_depth(source, -v[1] * 1.2 * dt);
+            if ray.controls_valid != 0 && (!modal || channel == 0) {
+                let captured_before = desktop.has_pointer_capture(source);
+                if let Err(e) = route_pointer(desktop, i, ray.origin, ray.direction, channel, phase)
                 {
-                    desktop.cancel_pointer(source, "physical select route unavailable");
-                    *hand = Hand::default();
+                    desktop.cancel_pointer(source, "physical controller route failed");
+                    hand.buttons.cancel();
+                    eprintln!(
+                        "DIRECT_INPUT_ERROR hand={i} channel={channel} phase={phase} error={e:#}"
+                    );
                     continue;
                 }
-                if phase == "press" || phase == "release" {
-                    eprintln!("DIRECT_PHYSICAL_SELECT hand={side} phase={phase}");
+                if matches!(phase, "press" | "release") {
+                    eprintln!(
+                        "DIRECT_INPUT hand={i} channel={channel} phase={phase} captured_before={} captured_after={}",
+                        u8::from(captured_before),
+                        u8::from(desktop.has_pointer_capture(source))
+                    );
+                }
+            }
+            if !grabbing && v != [0.; 2] && dt > 0. {
+                if let Err(e) = route_stick(
+                    desktop,
+                    i,
+                    ray.origin,
+                    ray.direction,
+                    stick,
+                    [v[0] * 600. * dt, -v[1] * 600. * dt],
+                ) {
+                    eprintln!("DIRECT_STICK_ERROR hand={i} error={e:#}");
                 }
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Hand;
-
-    #[test]
-    fn held_trigger_at_takeover_requires_a_neutral_sample() {
-        let mut hand = Hand::default();
-        assert_eq!(hand.phase(1.), "hover");
-        assert_eq!(hand.phase(0.48), "hover");
-        assert_eq!(hand.phase(0.), "hover");
-        assert_eq!(hand.phase(0.7), "press");
-        assert_eq!(hand.phase(0.5), "drag");
-        assert_eq!(hand.phase(0.3), "release");
-        assert_eq!(hand.phase(0.), "hover");
     }
 }

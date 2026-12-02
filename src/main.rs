@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use hyperspace_wm::desktop;
 use vultra_compositor::{environment, renderer, timeline, ui_profile};
+mod controller_actions;
 mod controls;
 mod hand_tracking;
 mod input;

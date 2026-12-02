@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[path = "../controller_actions.rs"]
+mod controller_actions;
 mod direct_scan;
 mod host_input;
 #[path = "physical_select/mod.rs"]

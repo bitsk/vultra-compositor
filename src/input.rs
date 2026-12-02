@@ -5,7 +5,7 @@ use openxr as xr;
 use std::time::Instant;
 use vultra_compositor::hand_state::{HandState, pose_ray};
 
-const SOURCES: [&str; 2] = ["controller_ray:left", "controller_ray:right"];
+use crate::controller_actions::{ButtonGate, SOURCES, route_pointer, route_stick, stick_curve};
 
 #[derive(Default)]
 struct Observation {
@@ -730,20 +730,7 @@ impl Input {
             let grabbing = desktop.grab_depth(SOURCES[hand], -stick[1] * 1.2 * dt);
             self.routes[hand] = phase;
             let had_capture = desktop.has_pointer_capture(SOURCES[hand]);
-            let result = if ray.channel == 1 {
-                desktop.ray_squeeze(ray.origin, ray.direction, phase, SOURCES[hand])
-            } else {
-                let button = match ray.channel {
-                    2 => 273,
-                    3 => 274,
-                    _ => 272,
-                };
-                if button == 272 {
-                    desktop.ray_controller_select(ray.origin, ray.direction, phase, SOURCES[hand])
-                } else {
-                    desktop.ray_button(ray.origin, ray.direction, phase, SOURCES[hand], button)
-                }
-            };
+            let result = route_pointer(desktop, hand, ray.origin, ray.direction, ray.channel, phase);
             self.route_ok[hand] = result.is_ok();
             if let Err(error) = result {
                 eprintln!("XR_INPUT_ROUTE={} {error:#}", SOURCES[hand]);
@@ -787,25 +774,7 @@ impl Input {
             let scroll = [stick[0] * 600. * dt, -stick[1] * 600. * dt];
             if !grabbing && scroll != [0., 0.] {
                 self.scroll_delta[hand] = scroll;
-                let result = desktop
-                    .controller_page_at(
-                        SOURCES[hand],
-                        ray.origin,
-                        ray.direction,
-                        self.controllers[hand].stick,
-                    )
-                    .and_then(|handled| {
-                        if handled {
-                            Ok(())
-                        } else {
-                            desktop.controller_scroll_at(
-                                SOURCES[hand],
-                                ray.origin,
-                                ray.direction,
-                                scroll,
-                            )
-                        }
-                    });
+                let result = route_stick(desktop,hand,ray.origin,ray.direction,self.controllers[hand].stick,scroll);
                 self.scroll_ok[hand] = result.is_ok();
                 if let Err(error) = result {
                     eprintln!("XR_INPUT_SCROLL={} {error:#}", SOURCES[hand]);
@@ -813,117 +782,5 @@ impl Input {
             }
         }
         Ok(())
-    }
-}
-
-/// Each hand owns one interaction at a time. Consume other button edges even
-/// when refused, so releasing the owner never replays a held secondary press.
-struct ButtonGate {
-    latched: [bool; 4],
-    blocked: [bool; 4],
-    owner: Option<usize>,
-}
-impl Default for ButtonGate {
-    fn default() -> Self {
-        Self {
-            latched: [false; 4],
-            blocked: [true; 4],
-            owner: None,
-        }
-    }
-}
-impl ButtonGate {
-    fn cancel(&mut self) {
-        self.latched = [false; 4];
-        self.blocked = [true; 4];
-        self.owner = None;
-    }
-    fn sample(&mut self, values: [f32; 4]) -> (usize, &'static str) {
-        let previous = self.latched;
-        for (i, value) in values.into_iter().enumerate() {
-            if !value.is_finite() {
-                self.latched[i] = false;
-                self.blocked[i] = true;
-                continue;
-            }
-            if self.blocked[i] {
-                if value.is_finite() && value <= 0.35 {
-                    self.blocked[i] = false;
-                }
-                self.latched[i] = false;
-            } else {
-                let press = [0.65, 0.60, 0.5, 0.5][i];
-                if !value.is_finite() || value <= 0.35 {
-                    self.latched[i] = false;
-                } else if value >= press {
-                    self.latched[i] = true;
-                }
-            }
-        }
-        if let Some(i) = self.owner {
-            if !self.latched[i] {
-                self.owner = None;
-                return (i, "release");
-            }
-            return (i, "drag");
-        }
-        for i in [1, 0, 2, 3] {
-            if self.latched[i] && !previous[i] {
-                self.owner = Some(i);
-                return (i, "press");
-            }
-        }
-        (0, "hover")
-    }
-}
-fn stick_curve(v: [f32; 2]) -> [f32; 2] {
-    if !v.iter().all(|v| v.is_finite()) {
-        return [0.; 2];
-    }
-    let radius = v[0].hypot(v[1]);
-    if radius <= 0.18 {
-        return [0.; 2];
-    }
-    let n = (radius.min(1.) - 0.18) / 0.82;
-    let gain = (0.35 * n + 0.65 * n * n) / radius;
-    v.map(|x| x * gain)
-}
-
-#[cfg(test)]
-mod interaction_tests {
-    use super::*;
-    #[test]
-    fn chatter_squeeze_priority_and_held_buttons_never_replay() {
-        let mut gate = ButtonGate::default();
-        assert_eq!(gate.sample([1., 0., 0., 0.]).1, "hover"); // startup held
-        gate.sample([0.; 4]);
-        for v in [0.45, 0.55, 0.64, 0.50] {
-            assert_eq!(gate.sample([v, 0., 0., 0.]).1, "hover");
-        }
-        assert_eq!(gate.sample([0.65, 0., 0., 0.]), (0, "press"));
-        for v in [0.64, 0.50, 0.36] {
-            assert_eq!(gate.sample([v, 0., 0., 0.]), (0, "drag"));
-        }
-        assert_eq!(gate.sample([0.35, 0., 1., 0.]), (0, "release"));
-        assert_eq!(gate.sample([0., 0., 1., 0.]).1, "hover"); // refused secondary not replayed
-        gate.sample([0.; 4]);
-        assert_eq!(gate.sample([0.8, 0.6, 0., 0.]), (1, "press"));
-        assert_eq!(gate.sample([0.8, 0.35, 0., 0.]), (1, "release"));
-        assert_eq!(gate.sample([0.8, 0., 0., 0.]).1, "hover");
-        gate.cancel();
-        assert_eq!(gate.sample([0.5, 0., 1., 1.]).1, "hover");
-        gate.sample([0.; 4]);
-        assert_eq!(gate.sample([0., 0., 0., 1.]), (3, "press"));
-        gate.cancel();
-        assert_eq!(gate.sample([0., 0., 0., 1.]).1, "hover");
-    }
-    #[test]
-    fn radial_stick_deadzone_finite_and_precision() {
-        assert_eq!(stick_curve([0.1, 0.1]), [0.; 2]);
-        assert_eq!(stick_curve([f32::NAN, 0.]), [0.; 2]);
-        let diagonal = stick_curve([1., 1.]);
-        assert!((diagonal[0].hypot(diagonal[1]) - 1.).abs() < 1e-6);
-        assert!(stick_curve([0.5, 0.])[0] < 0.4);
-        assert_eq!(stick_curve([1., 0.]), [1., 0.]);
     }
 }

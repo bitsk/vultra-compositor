@@ -10,14 +10,14 @@ use std::{
     rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
-use vultra_backend_direct::{AetherUniformBlock, ControllerRay};
+use vultra_backend_direct::AetherUniformBlock;
 use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
 
 struct Feedback {
     settled_aether: Option<u64>,
     dim_environment: Option<bool>,
     head: Option<([f32; 3], [f32; 4])>,
-    rays: [Option<ControllerRay>; 2],
+    inputs: Vec<(u64, physical_select::Samples)>,
     avatar: Option<xr_agent_avatar::Presentation>,
     imports: Vec<(String, Result<(), String>)>,
 }
@@ -136,8 +136,9 @@ fn produce(
         } else if let Some(host) = &mut host {
             host.poll(&mut d, fb.head, fov)?;
         } else {
-            let now = vultra_compositor::timeline::now() as u64;
-            physical.poll_samples(&mut d, fb.rays.map(|r| r.filter(|s| s.expires_ns > now)))?;
+            for &(at, samples) in &fb.inputs {
+                physical.poll_samples(&mut d, at, samples)?;
+            }
         }
         let changed = d
             .panels(xr_shell_raster::rasterize, false)?
@@ -205,7 +206,7 @@ fn produce(
             aether_revision: d.aether_revision(),
             visuals: if o.replay.is_none() { d.controller_visuals } else { 0 },
             controller_hits: std::array::from_fn(|i| {
-                let ray = fb.rays[i]?;
+                let ray = fb.inputs.last()?.1[i]?;
                 d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
             }),
             geometry: snapshot,
@@ -252,24 +253,19 @@ pub(super) fn run(
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        let tick = |backend: &Backend, imports, settled_aether| Feedback {
+        let tick = |backend: &Backend, imports, settled_aether, inputs| Feedback {
             settled_aether,
             dim_environment: backend.dim_environment,
             head: backend.last_head,
             avatar: backend.last_companion(),
             imports,
-            rays: std::array::from_fn(|i| {
-                if o.replay.is_none() && !o.xcb && backend.last_head.is_some() {
-                    display.controller_ray(i as u32)
-                } else {
-                    None
-                }
-            }),
+            inputs,
         };
         let result = (|| -> Result<()> {
             set_scheduler(o.fifo)?;
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
-            requests.send(tick(&backend, Vec::new(), None))?;
+            let mut inputs = Vec::new();
+            requests.send(tick(&backend, Vec::new(), None, Vec::new()))?;
             let mut scene = replies.recv()?;
             let mut revision = 1u64;
             let mut pending = None;
@@ -291,8 +287,18 @@ pub(super) fn run(
                 for (id, frame) in scene.updates.drain(..) {
                     backend.streams.update_dmabuf(id, frame)?;
                 }
+                if o.replay.is_none() && !o.xcb {
+                    let at = vultra_compositor::timeline::now() as u64;
+                    if inputs.len() >= 16 {
+                        // A stalled WM must rearm on neutral before accepting another press.
+                        inputs.clear();
+                        inputs.push((at, [None; 2]));
+                    }
+                    let samples = std::array::from_fn(|i| backend.last_head.and_then(|_| display.controller_ray(i as u32)));
+                    inputs.push((at, samples));
+                }
                 if ready {
-                    requests.send(tick(&backend, acks, settled_aether))?;
+                    requests.send(tick(&backend, acks, settled_aether, std::mem::take(&mut inputs)))?;
                 }
                 let panels = scene
                     .pixels
