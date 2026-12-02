@@ -14,6 +14,7 @@ use vultra_backend_direct::{AetherUniformBlock, ControllerRay};
 use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
 
 struct Feedback {
+    settled_aether: Option<u64>,
     dim_environment: Option<bool>,
     head: Option<([f32; 3], [f32; 4])>,
     rays: [Option<ControllerRay>; 2],
@@ -28,6 +29,7 @@ struct Pixels {
     damage: Option<Vec<[u32; 4]>>,
 }
 struct Snapshot {
+    aether_revision: u64,
     geometry: Vec<Geometry>,
     pixels: Option<Vec<Pixels>>,
     focus: Option<String>,
@@ -116,6 +118,7 @@ fn produce(
             d.dmabuf_import_result(&id, result)?;
         }
         if let Some(dim) = fb.dim_environment { d.set_passthrough_dim(dim); }
+        if let Some(revision) = fb.settled_aether { d.finish_aether_transition(revision); }
         d.observe_cognitive_avatar(fb.avatar);
         d.tick()?;
         let mut moved = d.animate(dt);
@@ -197,6 +200,7 @@ fn produce(
             fullscreen: c.fullscreen,
         });
         let scene = Snapshot {
+            aether_revision: d.aether_revision(),
             geometry: snapshot,
             pixels,
             focus: d.focus_quad_window().map(str::to_owned),
@@ -241,7 +245,8 @@ pub(super) fn run(
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        let tick = |backend: &Backend, imports| Feedback {
+        let tick = |backend: &Backend, imports, settled_aether| Feedback {
+            settled_aether,
             dim_environment: backend.dim_environment,
             head: backend.last_head,
             avatar: backend.last_companion(),
@@ -257,11 +262,12 @@ pub(super) fn run(
         let result = (|| -> Result<()> {
             set_scheduler(o.fifo)?;
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
-            requests.send(tick(&backend, Vec::new()))?;
+            requests.send(tick(&backend, Vec::new(), None))?;
             let mut scene = replies.recv()?;
             let mut revision = 1u64;
             let mut pending = None;
             let mut ready = true;
+            let mut settled_aether = None;
             let mut restored = scene.restore;
             while !stop.load(Ordering::Relaxed) && o.frames.is_none_or(|n| backend.frames < n) {
                 backend.streams.poll_dmabuf()?;
@@ -279,7 +285,7 @@ pub(super) fn run(
                     backend.streams.update_dmabuf(id, frame)?;
                 }
                 if ready {
-                    requests.send(tick(&backend, acks))?;
+                    requests.send(tick(&backend, acks, settled_aether))?;
                 }
                 let panels = scene
                     .pixels
@@ -324,6 +330,7 @@ pub(super) fn run(
                 } else {
                     backend.present(&input)?;
                 }
+                settled_aether = backend.aether_settled().then_some(scene.aether_revision);
                 let next = match pending.take() {
                     Some(new) => Some(new),
                     None => match replies.try_recv() {

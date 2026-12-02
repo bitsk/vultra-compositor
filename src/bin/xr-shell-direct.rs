@@ -150,6 +150,7 @@ fn desktop(
     }
     d.single_window_trial = o.single_window;
     d.use_direct_shell_panels();
+    d.synchronize_appearance_with_scan();
     d.set_dmabuf_feedback(feedback);
     Ok(d)
 }
@@ -341,6 +342,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 backend.present(&scene)?;
             }
             if let Some(dim) = backend.dim_environment { d.set_passthrough_dim(dim); }
+            if backend.aether_settled() { d.finish_aether_transition(d.aether_revision()); }
             d.observe_cognitive_avatar(backend.last_companion());
             geometry.truncate(scene_len);
         }

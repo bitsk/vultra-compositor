@@ -205,6 +205,10 @@ impl Backend {
             frames: 0,
         })
     }
+    pub fn aether_settled(&self) -> bool {
+        self.changed.max(self.pano_changed).elapsed() >= Duration::from_millis(600)
+    }
+
     pub fn scene_locked(&self) -> bool {
         self.job.is_some()
     }
