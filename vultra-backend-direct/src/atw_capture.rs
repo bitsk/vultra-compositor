@@ -35,6 +35,13 @@ impl Capture {
         }
         Ok(())
     }
+    pub fn request(&self) -> Result<Option<String>> {
+        match fs::read_to_string(self.dir.join("request")) {
+            Ok(spec) => Ok(Some(spec)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -47,13 +54,8 @@ impl Capture {
         latch: i64,
         mode: &str,
         focus: bool,
+        spec: &str,
     ) -> Result<()> {
-        let request = self.dir.join("request");
-        let spec = match fs::read_to_string(&request) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
         let mut fields = spec.split_whitespace();
         let requested = fields.next().unwrap_or("");
         ensure!(
@@ -194,7 +196,7 @@ impl Capture {
             frame: f.id,
             metadata,
         });
-        fs::remove_file(request)?;
+        fs::remove_file(self.dir.join("request"))?;
         Ok(())
     }
 }

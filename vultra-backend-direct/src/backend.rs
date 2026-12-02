@@ -522,8 +522,9 @@ impl Backend {
         if let Some(atlas) = &mut self.atlas {
             atlas.upload_optics(f.cmd);
         }
+        let capture_request = self.capture.as_ref().map(crate::atw_capture::Capture::request).transpose()?.flatten();
         let query = if let Some(controller) = &mut self.controllers {
-            controller.prepare_queries(f.cmd, slot, f.id, self.capture.is_some() && self.frames % 16 == 0)?
+            controller.prepare_queries(f.cmd, slot, f.id, capture_request.is_some())?
         } else { None };
         self.sampled[slot].clear();
         self.tiles.retire(slot);
@@ -745,8 +746,12 @@ impl Backend {
             let waiting_for_scene = !self.scene_ready && !fits;
             let produce = !refresh_estimate && self.job.is_none()
                 && self.scene_ready && !static_source && !fits;
+            // A static desktop may otherwise stay in warp indefinitely. Honour
+            // an explicit native readback at the next clean scene boundary.
+            let native_readback = self.job.is_none() && capture_request.as_deref()
+                .is_some_and(|request| request.split_whitespace().next() == Some("scene"));
             let reuse = mature.filter(|(old, _)| {
-                old.focus_key == focus_key
+                !native_readback && old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
                     && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
@@ -999,7 +1004,7 @@ impl Backend {
                 );
             }
             let src = warped.or(fresh);
-            if let (Some(c), Some(src), Some(poses)) = (&mut self.capture, src, scan_poses) {
+            if let (Some(c), Some(src), Some(poses), Some(request)) = (&mut self.capture, src, scan_poses, capture_request.as_deref()) {
                 c.record(
                     &self.gpu,
                     &self.display,
@@ -1010,6 +1015,7 @@ impl Backend {
                     latch_ns,
                     if warped.is_some() { "warp" } else { "scene" },
                     self.renderer.atw_focus.is_some(),
+                    request,
                 )?;
             }
             eprintln!(
