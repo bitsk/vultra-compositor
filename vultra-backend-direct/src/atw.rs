@@ -28,6 +28,11 @@ struct HistoryImage {
     ready_after: i64,
     initialized: bool,
 }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FocusProof {
+    uncovered: Option<vk::Rect2D>,
+    hidden: Option<vk::Rect2D>,
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Source {
     pub frame: i64,
@@ -42,7 +47,7 @@ pub(crate) struct Source {
     pub sensor_ns: i64,
     pub packets: u64,
     pub camera_until: i64,
-    pub clear: [Option<vk::Rect2D>; 2],
+    pub clear: [FocusProof; 2],
 }
 impl Source {
     // Rotation-only history cannot fill disocclusions caused by translation.
@@ -540,6 +545,12 @@ struct WarpUniform {
     origin: [f32; 4],
     grid: [i32; 4],
 }
+#[derive(Default)]
+pub(crate) struct WarpStats {
+    pub scan: crate::VisibilityStats,
+    pub focus_pixels: [u64; 2],
+    pub hidden_pixels: [u64; 2],
+}
 impl DirectRenderer {
     pub(crate) fn focus_core(
         &self,
@@ -547,73 +558,102 @@ impl DirectRenderer {
         focus: Option<&Surface>,
         surfaces: &[Surface],
         projected: bool,
-    ) -> [Option<vk::Rect2D>; 2] {
+    ) -> [FocusProof; 2] {
+        let diagnostic = std::env::var_os("VULTRA_ATW_DIAGNOSTICS").is_some();
+        let area = |r: &vk::Rect2D| u64::from(r.extent.width) * u64::from(r.extent.height);
         std::array::from_fn(|i| {
-            let f = focus?;
-            if projected {
-                return None;
-            }
+            let mut proof = FocusProof::default();
+            let Some(f) = focus.filter(|_| !projected) else {
+                return proof;
+            };
             let eye = &eyes[i];
             let grid = &self.grids[i];
-            let (bounds, _, _) = grid.surface_mesh(eye, f.frame)?;
-            let diagnostic = std::env::var_os("VULTRA_ATW_DIAGNOSTICS").is_some();
-            let mut core = match grid.solid_scissor(eye, f, bounds) {
-                Some(rect) => rect,
-                None => {
-                    if diagnostic {
-                        eprintln!(
-                            "DIRECT_ATW_CERT eye={} reason=unproven_solid bounds_px={} opaque_cells={} decorated={}",
-                            i,
-                            u64::from(bounds.extent.width) * u64::from(bounds.extent.height),
-                            f.coverage.solid.iter().map(|w| w.count_ones()).sum::<u32>(),
-                            u8::from(f.glass_edge)
-                        );
-                    }
-                    return None;
-                }
+            let Some((bounds, _, _)) = grid.surface_mesh(eye, f.frame) else {
+                return proof;
             };
-            let focus_position = surfaces.iter().position(|s| {
+            proof.uncovered = grid.solid_scissor(eye, f, bounds);
+            let Some(focus_position) = surfaces.iter().position(|s| {
                 s.frame == f.frame && s.texture.map(|t| t.view) == f.texture.map(|t| t.view)
-            })?;
+            }) else {
+                return FocusProof::default();
+            };
             for (index, other) in surfaces.iter().enumerate() {
+                let selected = (focus_position, *f);
+                let candidate = (index, *other);
                 if index == focus_position
-                    || !crate::optical_tiles::can_occlude(
-                        eye,
-                        (focus_position, *f),
-                        (index, *other),
-                    )
+                    || !crate::optical_tiles::can_occlude(eye, selected, candidate)
                 {
                     continue;
                 }
-                let Some((occluder, _, _)) =
+                let Some((rect, _, _)) =
                     grid.surface_mesh_with_volume(eye, other.bounds_frame(), other.volume_radius())
                 else {
                     continue;
                 };
-                if let Some(hit) = crate::intersect_scissor(core, occluder) {
-                    let remainder = crate::outside_window(core, hit, false)
-                        .max_by_key(|r| u64::from(r.extent.width) * u64::from(r.extent.height));
-                    if diagnostic && remainder.is_none() {
-                        eprintln!(
-                            "DIRECT_ATW_CERT eye={} reason=occluded focus_index={} other_index={} other_textured={} other_volume={}",
-                            i,
-                            focus_position,
-                            index,
-                            u8::from(other.texture.is_some()),
-                            u8::from(other.volume_radius().is_some())
-                        );
+                let Some(hit) = crate::intersect_scissor(bounds, rect) else {
+                    continue;
+                };
+                if !crate::optical_tiles::can_occlude(eye, candidate, selected) {
+                    if let Some(hidden) = grid
+                        .solid_scissor(eye, other, hit)
+                        .and_then(|r| crate::intersect_scissor(r, hit))
+                    {
+                        proof.hidden = proof.hidden.into_iter().chain([hidden]).max_by_key(area);
                     }
-                    core = remainder?;
+                }
+                let Some(core) = proof.uncovered else {
+                    continue;
+                };
+                let Some(hit) = crate::intersect_scissor(core, rect) else {
+                    continue;
+                };
+                // A transparent decoration may share the full content plane.
+                // Its certified empty texels behind the guarded filter footprint
+                // allow the original focused content to pass unchanged.
+                let mut empty = *other;
+                empty.coverage.solid = other.coverage.empty;
+                empty.coverage.encoding =
+                    hyperspace_scene::coverage::SampleEncoding::LinearPremultiplied;
+                empty.tint[3] = 1.;
+                let transparent = grid
+                    .solid_scissor(eye, &empty, hit)
+                    .and_then(|r| crate::intersect_scissor(r, hit));
+                proof.uncovered = crate::outside_window(core, hit, false)
+                    .chain(transparent)
+                    .max_by_key(area);
+                if diagnostic {
+                    eprintln!(
+                        "DIRECT_ATW_OCCLUDER eye={} focus_index={} other_index={} solid_bits={} empty_bits={} transparent_px={} hidden_px={}",
+                        i,
+                        focus_position,
+                        index,
+                        other
+                            .coverage
+                            .solid
+                            .iter()
+                            .map(|n| n.count_ones())
+                            .sum::<u32>(),
+                        other
+                            .coverage
+                            .empty
+                            .iter()
+                            .map(|n| n.count_ones())
+                            .sum::<u32>(),
+                        transparent.as_ref().map_or(0, area),
+                        proof.hidden.as_ref().map_or(0, area)
+                    );
                 }
             }
             if diagnostic {
                 eprintln!(
-                    "DIRECT_ATW_CERT eye={} reason=certified pixels={}",
+                    "DIRECT_ATW_CERT eye={} native_px={} hidden_px={} focus_bounds_px={}",
                     i,
-                    u64::from(core.extent.width) * u64::from(core.extent.height)
+                    proof.uncovered.as_ref().map_or(0, area),
+                    proof.hidden.as_ref().map_or(0, area),
+                    area(&bounds)
                 );
             }
-            Some(core)
+            proof
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -628,8 +668,9 @@ impl DirectRenderer {
         focus: Option<&Surface>,
 
         extent: vk::Extent2D,
-    ) -> Result<[u64; 2]> {
-        let mut core_pixels = [0; 2];
+    ) -> Result<WarpStats> {
+        let mut stats = WarpStats::default();
+        stats.scan.overwrites_panel = true;
         let slot = &self.warp_slots[flight];
         let history = atw.texture(view);
         let optics = atw.optics();
@@ -752,7 +793,7 @@ impl DirectRenderer {
                     }],
                 );
                 d.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
-                let draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
+                let mut draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
                     d.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -760,6 +801,8 @@ impl DirectRenderer {
                     );
                     d.cmd_set_scissor(cmd, 0, &[clip]);
                     d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
+                    stats.scan.optical_draws += 1;
+                    stats.scan.submitted_indices += u64::from(count);
                 };
                 let Some((clip, _, _)) =
                     focus.and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
@@ -770,10 +813,7 @@ impl DirectRenderer {
                 for outside in crate::outside_window(rect, clip, false) {
                     draw(21, outside, first, count);
                 }
-                let (buffer, len) = atw.focus_mesh[i].indices(flight, eye, clip)?;
-                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
-                let start = 0;
-                let fast = source.clear[i].and_then(|old| {
+                let eroded = |old: vk::Rect2D| {
                     let [l, r, t, b] = eye.fov;
                     let xx = l.abs().max(r.abs());
                     let yy = t.abs().max(b.abs());
@@ -799,20 +839,41 @@ impl DirectRenderer {
                             height: old.extent.height - 2 * my,
                         },
                     };
+                    crate::intersect_scissor(safe, clip)
+                };
+                let hidden = source.clear[i].hidden.and_then(eroded);
+                if let Some(hidden) = hidden {
+                    stats.hidden_pixels[i] =
+                        u64::from(hidden.extent.width) * u64::from(hidden.extent.height);
+                    draw(21, hidden, first, count);
+                }
+                let fast = source.clear[i].uncovered.and_then(eroded).and_then(|safe| {
                     let current = self.grids[i].solid_scissor(eye, focus?, clip)?;
                     crate::intersect_scissor(current, safe)
                 });
-                if let Some(core) = fast {
-                    core_pixels[i] = u64::from(core.extent.width) * u64::from(core.extent.height);
-                    for edge in crate::outside_window(clip, core, false) {
-                        draw(23, edge, start, len);
+                let (buffer, len) = atw.focus_mesh[i].indices(flight, eye, clip)?;
+                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                let mut focus_region = |region: vk::Rect2D| {
+                    if let Some(core) = fast.and_then(|r| crate::intersect_scissor(region, r)) {
+                        stats.focus_pixels[i] +=
+                            u64::from(core.extent.width) * u64::from(core.extent.height);
+                        for edge in crate::outside_window(region, core, false) {
+                            draw(23, edge, 0, len);
+                        }
+                        draw(24, core, 0, len);
+                    } else {
+                        draw(23, region, 0, len);
                     }
-                    draw(24, core, start, len);
+                };
+                if let Some(hidden) = hidden {
+                    for visible in crate::outside_window(clip, hidden, false) {
+                        focus_region(visible);
+                    }
                 } else {
-                    draw(23, clip, start, len);
+                    focus_region(clip);
                 }
             }
         }
-        Ok(core_pixels)
+        Ok(stats)
     }
 }

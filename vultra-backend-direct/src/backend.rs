@@ -608,7 +608,7 @@ impl Backend {
         let mut fresh = None;
         let mut warped = None;
         let mut band_report = None;
-        let mut core_pixels = [0; 2];
+        let mut warp_stats = crate::atw::WarpStats::default();
         let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
             let companion = self
@@ -650,7 +650,7 @@ impl Backend {
                 self.renderer
                     .focus_core(&eyes, focus.as_ref(), &surfaces, projections.is_some())
             } else {
-                [None; 2]
+                [Default::default(); 2]
             };
             let source = Source {
                 revision: self.revision,
@@ -732,7 +732,7 @@ impl Backend {
                 }
                 begin(true);
                 let atw = self.atw.as_mut().unwrap();
-                core_pixels = self.renderer.warp(
+                warp_stats = self.renderer.warp(
                     f.cmd,
                     slot,
                     &eyes,
@@ -743,11 +743,7 @@ impl Backend {
                     extent,
                 )?;
                 warped = Some(old);
-                crate::VisibilityStats {
-                    overwrites_panel: true,
-                    optical_draws: 2,
-                    ..Default::default()
-                }
+                warp_stats.scan
             } else {
                 self.job = None;
                 self.display.hold_inputs(false);
@@ -808,7 +804,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -844,10 +840,12 @@ impl Backend {
                     .to_degrees()
                 }),
                 u8::from(self.renderer.atw_focus.is_some()),
-                core_pixels[0],
-                core_pixels[1],
+                warp_stats.focus_pixels[0],
+                warp_stats.focus_pixels[1],
                 self.revision,
-                src.map_or(0, |s| s.revision)
+                src.map_or(0, |s| s.revision),
+                warp_stats.hidden_pixels[0],
+                warp_stats.hidden_pixels[1]
             );
         }
         self.display.present()?;
