@@ -37,21 +37,27 @@ fn main() -> Result<()> {
             _ => bail!("unknown option {arg}"),
         }
     }
-    let required =
-        if ["DebugInput", "GetScene", "GetLayout"].contains(&kind.as_str()) || click.is_some() {
-            vec!["core.v1", "debug.v1"]
-        } else if matches!(kind.as_str(), "ApplicationFeedback" | "WindowIntent") {
-            vec!["core.v1", "window.v1"]
-        } else if matches!(
-            kind.as_str(),
-            "SetAetherPreset" | "GetAetherPresets" | "GetAetherTheme"
-        ) {
-            vec!["core.v1", "aether.v1"]
-        } else if kind == "CompanionSkin" {
-            vec!["core.v1", "companion.v1"]
-        } else {
-            vec!["core.v1", "snapshot.v1"]
-        };
+    let required = if ["DebugInput", "GetScene", "GetLayout"].contains(&kind.as_str())
+        || click.is_some()
+    {
+        vec!["core.v1", "debug.v1"]
+    } else if matches!(kind.as_str(), "ApplicationFeedback" | "WindowIntent") {
+        vec!["core.v1", "window.v1"]
+    } else if matches!(
+        kind.as_str(),
+        "SetAetherPreset" | "GetAetherPresets" | "GetAetherTheme"
+    ) {
+        vec!["core.v1", "aether.v1"]
+    } else if matches!(
+        kind.as_str(),
+        "GetSpatialSettings" | "ApplySavedAether" | "SetSnapshotAccess" | "SetCompanionConvergence"
+    ) {
+        vec!["core.v1", "settings.v1"]
+    } else if kind == "CompanionSkin" {
+        vec!["core.v1", "companion.v1"]
+    } else {
+        vec!["core.v1", "snapshot.v1"]
+    };
     let mut client = Client::connect(
         &socket,
         &format!("xr-shellctl-{}", std::process::id()),
