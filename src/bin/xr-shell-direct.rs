@@ -281,6 +281,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     }
     d.set_ui_anchor(Some([0.; 3]));
     let mut physical = physical_select::Seat::default();
+    let mut home = physical_select::Home::default();
     let mut last = Instant::now();
     let mut geometry = Vec::new();
     let mut restore_serial = d.aether_restore_serial();
@@ -290,9 +291,11 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             let now = Instant::now();
             let dt = now.duration_since(last).as_secs_f32();
             last = now;
+            let recentered = !o.xcb && home.poll(&display, &mut backend)?;
+            if recentered { physical.recenter(&mut d); }
             d.tick()?;
             update_clients(&mut backend.streams, &mut d)?;
-            let mut moved = d.animate(dt);
+            let mut moved = d.animate(dt) || recentered;
             if let Some((pos, q)) = backend.last_head {
                 d.observe_horizon_head(pos, q);
                 d.observe_view_bounds([-half_fov, half_fov])?;

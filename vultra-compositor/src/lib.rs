@@ -2,6 +2,7 @@ use hyperspace_scene::spatial;
 pub mod environment;
 pub mod gpu_timing;
 pub mod hand_state;
+pub mod home_hold;
 pub mod renderer;
 pub mod timeline;
 

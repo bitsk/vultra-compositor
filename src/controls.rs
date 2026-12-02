@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use vultra_compositor::home_hold::HomeHold;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -120,7 +121,7 @@ impl Controls {
                     && v["controls_valid"][hand] == true)
                     .then_some((observed, v["system_buttons"][hand] == true))
             });
-            fire |= self.home[hand].sample(sample);
+            fire |= self.home[hand].sample(sample, 250_000_000);
         }
         fire
     }
@@ -178,60 +179,5 @@ impl Drop for Controls {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct HomeHold {
-    armed: bool,
-    since: Option<u64>,
-    fired: bool,
-}
-impl HomeHold {
-    fn sample(&mut self, sample: Option<(u64, bool)>) -> bool {
-        let Some((time, down)) = sample else {
-            *self = Self::default();
-            return false;
-        };
-        if !down {
-            self.armed = true;
-            self.since = None;
-            self.fired = false;
-            return false;
-        }
-        if !self.armed || self.fired {
-            return false;
-        }
-        let start = *self.since.get_or_insert(time);
-        if time < start {
-            *self = Self::default();
-            return false;
-        }
-        if time - start < 1_000_000_000 {
-            return false;
-        }
-        self.fired = true;
-        true
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn home_requires_fresh_release_and_fires_once_per_hold() {
-        let mut h = HomeHold::default();
-        assert!(!h.sample(Some((1, true))));
-        assert!(!h.sample(Some((2_000_000_000, true))));
-        assert!(!h.sample(Some((3_000_000_000, false))));
-        assert!(!h.sample(Some((4_000_000_000, true))));
-        assert!(!h.sample(Some((4_999_999_999, true))));
-        assert!(h.sample(Some((5_000_000_000, true))));
-        assert!(!h.sample(Some((8_000_000_000, true))));
-        assert!(!h.sample(None));
-        assert!(!h.sample(Some((10_000_000_000, true))));
-        assert!(!h.sample(Some((11_000_000_000, false))));
-        assert!(!h.sample(Some((12_000_000_000, true))));
-        assert!(!h.sample(Some((12_000_000_000, true))));
-        assert!(h.sample(Some((13_000_000_000, true))));
     }
 }

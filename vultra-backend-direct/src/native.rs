@@ -146,6 +146,8 @@ pub struct Display {
     projections: std::cell::OnceCell<GetProjections>,
     _stats: Arc<ValidationStats>,
     haptic: unsafe extern "C" fn(Handle, u32, f32, u32) -> i32,
+    read_home: unsafe extern "C" fn(Handle, u32, *mut u64, *mut u32) -> i32,
+    recenter: unsafe extern "C" fn(Handle) -> i32,
     read_controller: unsafe extern "C" fn(Handle, u32, u32, *mut ControllerRay) -> i32,
     _lib: Library,
 }
@@ -178,6 +180,8 @@ impl Display {
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
             let close = *lib.get(b"vultra_direct_close\0")?;
+            let read_home = *lib.get(b"vultra_direct_read_home\0")?;
+            let recenter = *lib.get(b"vultra_direct_recenter\0")?;
             let haptic = *lib.get(b"vultra_direct_haptic\0")?;
             let read_controller = *lib.get(b"vultra_direct_read_controller_actions\0")?;
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
@@ -231,6 +235,8 @@ impl Display {
                 projections: std::cell::OnceCell::new(),
                 _stats: stats,
                 haptic,
+                read_home,
+                recenter,
                 read_controller,
                 _lib: lib,
             });
@@ -268,6 +274,17 @@ impl Display {
     pub fn haptic(&self, hand: usize, amplitude: f32, milliseconds: u32) -> bool {
         unsafe { (self.haptic)(self.handle, hand as u32, amplitude, milliseconds) != 0 }
     }
+    pub fn home_button(&self, hand: usize) -> Option<(u64, bool)> {
+        let mut observed = 0;
+        let mut pressed = 0;
+        let valid = unsafe { (self.read_home)(self.handle, hand as u32, &mut observed, &mut pressed) };
+        (valid == 1).then_some((observed, pressed != 0))
+    }
+
+    pub fn recenter(&self) -> bool {
+        unsafe { (self.recenter)(self.handle) == 1 }
+    }
+
     pub fn controller_ray(&self, side: u32) -> Option<ControllerRay> {
         let mut sample = ControllerRay::default();
         let valid = unsafe { (self.read_controller)(self.handle, side, size_of::<ControllerRay>() as u32, &mut sample) };

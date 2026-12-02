@@ -45,7 +45,54 @@ pub(super) struct Seat {
     last_scan: Option<u64>,
 }
 
+/// Home is a system control. Process it on the display owner so missing
+/// optical hand tracking or a busy scene worker cannot swallow the gesture.
+#[derive(Default)]
+pub(super) struct Home {
+    holds: [vultra_compositor::home_hold::HomeHold; 2],
+    pending: u8,
+    pub(super) count: u64,
+}
+
+impl Home {
+    fn observe(&mut self, samples: [Option<(u64, bool)>; 2]) {
+        for (i, (hold, sample)) in self.holds.iter_mut().zip(samples).enumerate() {
+            if hold.sample(sample, 100_000_000) {
+                self.pending |= 1 << i;
+            } else if !hold.held() {
+                self.pending &= !(1 << i);
+            }
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        display: &Display,
+        backend: &mut vultra_backend_direct::Backend,
+    ) -> Result<bool> {
+        self.observe(std::array::from_fn(|hand| display.home_button(hand)));
+        if self.pending == 0 || !display.recenter() {
+            return Ok(false);
+        }
+        backend.invalidate_scene()?;
+        backend.last_head = None;
+        self.count += 1;
+        eprintln!("DIRECT_HOME_RECENTER hands={} count={} scope=shell_xz_yaw floor=preserved", self.pending, self.count);
+        self.pending = 0;
+        Ok(true)
+    }
+}
+
 impl Seat {
+    pub(super) fn recenter(&mut self, desktop: &mut Desktop) {
+        for (hand, source) in self.hands.iter_mut().zip(SOURCES) {
+            desktop.cancel_pointer(source, "desktop recentered");
+            *hand = Hand::default();
+        }
+        desktop.recenter_taskbar();
+        desktop.set_ui_anchor(Some([0.; 3]));
+    }
+
     pub(super) fn poll(
         &mut self,
         display: &Display,
@@ -204,7 +251,24 @@ impl Seat {
 
 #[cfg(test)]
 mod tests {
-    use super::MenuButton;
+    use super::{Home, MenuButton};
+
+    #[test]
+    fn either_home_key_is_independent_of_the_other_hand_and_ray() {
+        for side in 0..2 {
+            let mut home = Home::default();
+            let mut hands = [None; 2];
+            for i in 0..=22 {
+                hands[side] = Some((i * 50_000_000, i != 0));
+                home.observe(hands);
+                assert_eq!(home.pending, if i >= 21 { 1 << side } else { 0 });
+            }
+            // A request waiting for a usable head pose expires with its button.
+            home.observe([None; 2]);
+            assert_eq!(home.pending, 0);
+        }
+    }
+
     #[test]
     fn back_and_long_summon_are_exclusive() {
         let mut key = MenuButton::default();

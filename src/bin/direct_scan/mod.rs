@@ -13,7 +13,14 @@ use std::{
 use vultra_backend_direct::AetherUniformBlock;
 use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
 
+struct PhysicalInput {
+    at: u64,
+    origin: u64,
+    rays: physical_select::Samples,
+}
+
 struct Feedback {
+    origin: u64,
     settled_aether: Option<u64>,
     dim_environment: Option<bool>,
     head: Option<([f32; 3], [f32; 4])>,
@@ -28,6 +35,7 @@ struct Pixels {
     damage: Option<Vec<[u32; 4]>>,
 }
 struct Snapshot {
+    origin: u64,
     aether_revision: u64,
     visuals: u8,
     replay_hands: Option<(u64, [xr_component_ipc::debug_replay::Hand; 2])>,
@@ -90,7 +98,7 @@ fn produce(
     initial: Sky,
     fov: [f32; 2],
     requests: Receiver<Feedback>,
-    input: Receiver<Vec<(u64, physical_select::Samples)>>,
+    input: Receiver<Vec<PhysicalInput>>,
     replies: SyncSender<Snapshot>,
     pulses: SyncSender<physical_select::Pulse>,
 ) -> Result<()> {
@@ -115,6 +123,8 @@ fn produce(
     let mut geometry = Vec::new();
     let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
     let mut rays = [None; 2];
+    let mut origin = 0;
+    let mut origin_changed = false;
     loop {
         let batch = input.try_recv().ok();
         let fb = match requests.try_recv() {
@@ -127,9 +137,16 @@ fn produce(
             // While ATW retains a scene, still consume focus acknowledgements,
             // press/release edges and drag motion on the desktop owner.
             d.tick()?;
-            for (at, samples) in batch {
-                physical.poll_samples(&mut d, at, samples, |p| { let _ = pulses.try_send(p); })?;
-                rays = samples;
+            for sample in batch {
+                if sample.origin != origin {
+                    physical.recenter(&mut d);
+                    origin = sample.origin;
+                    origin_changed = true;
+                }
+                physical.poll_samples(&mut d, sample.at, sample.rays, |pulse| {
+                    let _ = pulses.try_send(pulse);
+                })?;
+                rays = sample.rays;
             }
         } else if fb.is_none() {
             std::thread::park();
@@ -146,7 +163,7 @@ fn produce(
         d.observe_cognitive_avatar(fb.avatar);
         if !has_batch { d.tick()?; }
         let mut moved = d.animate(dt);
-        if let Some((pos, q)) = fb.head {
+        if let Some((pos, q)) = fb.head.filter(|_| fb.origin == origin) {
             d.observe_horizon_head(pos, q);
             d.observe_view_bounds([-half, half])?;
             moved |= d.update_head(pos, q, dt);
@@ -164,7 +181,8 @@ fn produce(
         let changed = d
             .panels(xr_shell_raster::rasterize, false)?
             .map(|(_, layout)| layout);
-        if moved || changed == Some(true) {
+        if moved || changed == Some(true) || origin_changed {
+            origin_changed = false;
             geometry = d.panel_poses();
         }
         let mut snapshot = geometry.clone();
@@ -224,6 +242,7 @@ fn produce(
             fullscreen: c.fullscreen,
         });
         let scene = Snapshot {
+            origin,
             aether_revision: d.aether_revision(),
             visuals: d.controller_visuals,
             replay_hands,
@@ -280,7 +299,8 @@ pub(super) fn run(
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        let tick = |backend: &Backend, imports, settled_aether| Feedback {
+        let tick = |backend: &Backend, origin, imports, settled_aether| Feedback {
+            origin,
             settled_aether,
             dim_environment: backend.dim_environment,
             head: backend.last_head,
@@ -291,7 +311,8 @@ pub(super) fn run(
             set_scheduler(o.fifo)?;
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
             let mut inputs = Vec::new();
-            requests.send(tick(&backend, Vec::new(), None))?;
+            let mut home = physical_select::Home::default();
+            requests.send(tick(&backend, home.count, Vec::new(), None))?;
             worker.thread().unpark();
             let mut scene = replies.recv()?;
             let mut revision = 1u64;
@@ -319,14 +340,17 @@ pub(super) fn run(
                         let submitted = display.haptic(hand, amp, ms);
                         eprintln!("DIRECT_HAPTIC hand={hand} duration_ms={ms} submitted={submitted}");
                     }
+                    if home.poll(&display, &mut backend)? {
+                        inputs.clear();
+                    }
                     let at = vultra_compositor::timeline::now() as u64;
                     if inputs.len() >= 16 {
                         // A stalled WM must rearm on neutral before accepting another press.
                         inputs.clear();
-                        inputs.push((at, [None; 2]));
+                        inputs.push(PhysicalInput { at, origin: home.count, rays: [None; 2] });
                     }
                     let samples = std::array::from_fn(|i| backend.last_head.and_then(|_| display.controller_ray(i as u32)));
-                    inputs.push((at, samples));
+                    inputs.push(PhysicalInput { at, origin: home.count, rays: samples });
                     match input.try_send(std::mem::take(&mut inputs)) {
                         Ok(()) => worker.thread().unpark(),
                         Err(mpsc::TrySendError::Full(batch)) => inputs = batch,
@@ -334,7 +358,7 @@ pub(super) fn run(
                     }
                 }
                 if ready {
-                    requests.send(tick(&backend, acks, settled_aether))?;
+                    requests.send(tick(&backend, home.count, acks, settled_aether))?;
                     worker.thread().unpark();
                 }
                 let panels = scene
@@ -378,7 +402,11 @@ pub(super) fn run(
                     backend.set_replay_visuals(scene.replay_hands)?;
                 }
                 backend.controller_visuals = scene.visuals;
-                backend.controller_hits = scene.controller_hits;
+                backend.controller_hits = if scene.origin == home.count {
+                    scene.controller_hits
+                } else {
+                    [None; 2]
+                };
                 backend.prepare_scan(scene.focus.as_deref(), ready, revision);
                 if let Some(block) = scene.generated {
                     backend.present_with_aether(&input, block)?;
