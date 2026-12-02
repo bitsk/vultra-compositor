@@ -115,6 +115,11 @@ type GetProjections = unsafe extern "C" fn(Handle, *mut *const NativeProjection,
 type Close = unsafe extern "C" fn(Handle);
 
 pub struct Display {
+    replay: std::cell::OnceCell<
+        std::cell::RefCell<
+            xr_component_ipc::debug_replay::Receiver<xr_component_ipc::debug_replay::Head>,
+        >,
+    >,
     handle: Handle,
     pub atw: bool,
     hold_inputs: Option<unsafe extern "C" fn(Handle, u32)>,
@@ -182,6 +187,7 @@ impl Display {
                 "open",
             )?;
             let this = Rc::new(Self {
+                replay: Default::default(),
                 handle,
                 atw,
                 hold_inputs: if atw {
@@ -362,7 +368,14 @@ impl Display {
                 (self.scanout.context("ATW target not enabled")?)(self.handle, out.as_mut_ptr()),
                 "ATW scanout",
             )?;
-            Ok(out.assume_init())
+            let mut status = out.assume_init();
+            if let Some(rx) = self.replay.get() {
+                let mut rx = rx.borrow_mut();
+                let sample = rx.latest(vultra_compositor::timeline::now() as u64, |p| p.valid())?;
+                status.sensor_sample_ns = sample.map_or(0, |s| s.mono_ns as i64);
+                status.tracker_packets = sample.map_or(0, |s| s.seq);
+            }
+            Ok(status)
         }
     }
     pub fn begin(&self) -> Result<Frame> {
@@ -372,7 +385,39 @@ impl Display {
             Ok(frame.assume_init())
         }
     }
+    pub fn attach_replay(&self, dir: &std::path::Path) -> Result<()> {
+        let head = xr_component_ipc::debug_replay::Receiver::open(dir, "tracking.sock")?;
+        ensure!(
+            self.replay.set(std::cell::RefCell::new(head)).is_ok(),
+            "duplicate virtual head"
+        );
+        Ok(())
+    }
+
     pub fn latch(&self) -> Result<(u32, Option<[Pose; 2]>)> {
+        if let Some(rx) = self.replay.get() {
+            let mut rx = rx.borrow_mut();
+            let now = vultra_compositor::timeline::now() as u64;
+            let Some(s) = rx.latest(now, |p| p.valid())? else {
+                return Ok((0, None));
+            };
+            let rotation = s.value.rotation();
+            let [x, y, z, w] = rotation;
+            let right = [
+                1. - 2. * (y * y + z * z),
+                2. * (x * y + w * z),
+                2. * (x * z - w * y),
+            ];
+            // The virtual camera uses a 64 mm stereo baseline. The physical panel
+            // viewport and each eye's calibrated RGB optics remain native.
+            return Ok((
+                17,
+                Some([-0.032_f32, 0.032].map(|offset| Pose {
+                    rotation,
+                    position: std::array::from_fn(|i| s.value.position[i] + offset * right[i]),
+                })),
+            ));
+        }
         let mut eyes = MaybeUninit::<[Pose; 2]>::uninit();
         let mut flags = 0;
         unsafe {

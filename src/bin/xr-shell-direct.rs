@@ -38,6 +38,7 @@ struct Options {
     desktop: PathBuf,
     xcb: bool,
     atw: bool,
+    replay: Option<PathBuf>,
     validation: bool,
     openxr: bool,
     frames: Option<u64>,
@@ -54,6 +55,7 @@ impl Options {
         let mut desktop = None;
         let mut xcb = false;
         let mut atw = false;
+        let mut replay = false;
         let mut validation = false;
         let mut openxr = false;
         let mut frames = None;
@@ -78,6 +80,7 @@ impl Options {
                     }
                 }
                 "--atw" => atw = true,
+                "--debug-replay" => replay = true,
                 "--validation" => validation = true,
                 "--openxr-clients" => openxr = true,
                 "--frames" => {
@@ -98,8 +101,23 @@ impl Options {
             panorama.is_none() || aether_environments.is_none(),
             "--panorama and --aether-environments select different environment sources"
         );
+        let desktop: PathBuf = desktop.context("--desktop-socket is required")?;
+        let replay = if replay {
+            ensure!(
+                atw && !openxr && camera.is_none(),
+                "isolated replay requires ATW and virtual inputs"
+            );
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("missing session runtime")?;
+            Some(xr_component_ipc::debug_replay::session_dir(
+                std::path::Path::new(&runtime),
+                &desktop,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
-            desktop: desktop.context("--desktop-socket is required")?,
+            desktop,
+            replay,
             xcb,
             atw,
             validation,
@@ -120,7 +138,7 @@ fn desktop(
     feedback: Option<xr_component_ipc::DmabufFeedback>,
     supported: &[AetherPreset],
 ) -> Result<Desktop> {
-    let mut d = Desktop::new(&o.desktop, false)?;
+    let mut d = Desktop::new(&o.desktop, o.replay.is_some())?;
     if !o.clear_background {
         d.configure_aether(
             AetherTheme::Official {
@@ -167,6 +185,9 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw)?;
+    if let Some(dir) = &o.replay {
+        display.attach_replay(dir)?;
+    }
     if o.openxr {
         display.start_openxr_clients()?;
     }

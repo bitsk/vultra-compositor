@@ -325,6 +325,10 @@ impl Atw {
         let lut = HistoryImage::new(gpu, lut_extent, vk::Format::R16G16_UNORM)?;
         let (table, slope) = inverse(vertices, indices, &display.info.eyes)?;
         let packed = unsafe { bytes(&table) };
+        if let Some(dir) = std::env::var_os("VULTRA_ATW_CAPTURE_DIR") {
+            // Same RGB inverse, orientation and sampled calibration as this scan.
+            std::fs::write(std::path::Path::new(&dir).join("inverse384"), packed)?;
+        }
         let staging = Buffer::host(
             gpu.clone(),
             packed.len() as u64,

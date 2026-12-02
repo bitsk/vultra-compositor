@@ -3,6 +3,7 @@
 //! never waits for it after the first scene. Each request carries exactly one
 //! set of DMA-BUF import acknowledgements and has at most one reply in flight.
 use super::*;
+mod replay_input;
 use hyperspace_scene::{Geometry, Panel, PanelPixels, backend::CompanionScene, spatial::Frame};
 use std::{
     collections::BTreeMap,
@@ -97,6 +98,12 @@ fn produce(
     d.observe_view_bounds([-half, half])?;
     d.set_ui_anchor(Some([0.; 3]));
     let mut physical = physical_select::Seat::default();
+    let mut replay = o
+        .replay
+        .as_deref()
+        .map(replay_input::Seat::open)
+        .transpose()?;
+
     let mut last = Instant::now();
     let mut geometry = Vec::new();
     let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
@@ -117,7 +124,9 @@ fn produce(
         } else {
             d.invalidate_horizon_head();
         }
-        if let Some(host) = &mut host {
+        if let Some(seat) = &mut replay {
+            seat.poll(&mut d, dt)?;
+        } else if let Some(host) = &mut host {
             host.poll(&mut d, fb.head, fov)?;
         } else {
             let now = vultra_compositor::timeline::now() as u64;
@@ -235,7 +244,7 @@ pub(super) fn run(
             avatar: backend.last_companion(),
             imports,
             rays: std::array::from_fn(|i| {
-                if !o.xcb && backend.last_head.is_some() {
+                if o.replay.is_none() && !o.xcb && backend.last_head.is_some() {
                     display.controller_ray(i as u32)
                 } else {
                     None
