@@ -52,6 +52,16 @@ pub struct Pose {
     pub position: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ControllerRay {
+    pub received_ns: u64,
+    pub expires_ns: u64,
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
+    pub trigger: f32,
+}
+
 type Handle = *mut c_void;
 type Open = unsafe extern "C" fn(
     u32,
@@ -102,6 +112,7 @@ pub struct Display {
     close: Close,
     projections: std::cell::OnceCell<GetProjections>,
     _stats: Arc<ValidationStats>,
+    read_controller: unsafe extern "C" fn(Handle, u32, *mut ControllerRay) -> i32,
     _lib: Library,
 }
 
@@ -122,6 +133,7 @@ impl Display {
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
             let close = *lib.get(b"vultra_direct_close\0")?;
+            let read_controller = *lib.get(b"vultra_direct_read_controller\0")?;
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -156,6 +168,7 @@ impl Display {
                 close,
                 projections: std::cell::OnceCell::new(),
                 _stats: stats,
+                read_controller,
                 _lib: lib,
             });
             let i = &this.info;
@@ -189,6 +202,12 @@ impl Display {
             Ok(this)
         }
     }
+    pub fn controller_ray(&self, side: u32) -> Option<ControllerRay> {
+        let mut sample = ControllerRay::default();
+        let valid = unsafe { (self.read_controller)(self.handle, side, &mut sample) };
+        (valid == 1).then_some(sample)
+    }
+
     pub fn xcb_window(&self) -> Result<u32> {
         type Window = unsafe extern "C" fn(Handle, *mut u32) -> i32;
         unsafe {

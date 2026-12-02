@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod host_input;
+#[path = "physical_select/mod.rs"]
+mod physical_select;
 
 use host_input::HostInput;
 use vultra_backend_direct::{Backend, Display};
@@ -127,7 +129,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         Sky::Qingkong
     };
     let mut backend = Backend::new(
-        display,
+        display.clone(),
         o.panorama.as_deref(),
         o.camera.as_deref(),
         initial_sky,
@@ -195,6 +197,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         d.set_xr_focus(true);
     }
     d.set_ui_anchor(Some([0.; 3]));
+    let mut physical = physical_select::Seat::default();
     let mut last = Instant::now();
     let mut geometry = Vec::new();
     let mut restore_serial = d.aether_restore_serial();
@@ -237,6 +240,8 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             }
             if let Some(host) = &mut host {
                 host.poll(&mut d, backend.last_head, host_fov)?;
+            } else {
+                physical.poll(&display, &mut d, backend.last_head.is_some())?;
             }
             let changed = d
                 .panels(xr_shell_raster::rasterize, false)?

@@ -5,7 +5,7 @@ mod companion;
 mod native;
 mod optical_indices;
 pub use backend::Backend;
-pub use native::Display;
+pub use native::{ControllerRay, Display};
 mod optical_tiles;
 pub use optical_indices::OpticalIndices;
 mod projection;
