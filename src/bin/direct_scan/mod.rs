@@ -38,6 +38,37 @@ struct Snapshot {
     updates: Vec<(String, Option<DmabufFrame>)>,
 }
 impl Snapshot {
+    fn structure_changed(&self, previous: &Self) -> bool {
+        self.focus != previous.focus
+            || self.restore != previous.restore
+            || self
+                .geometry
+                .iter()
+                .map(|g| (&g.id, &g.source))
+                .ne(previous.geometry.iter().map(|g| (&g.id, &g.source)))
+            || self
+                .companion
+                .map(|s| (s.model, s.fullscreen, s.progress.is_some()))
+                != previous
+                    .companion
+                    .map(|s| (s.model, s.fullscreen, s.progress.is_some()))
+    }
+    fn invalidates(&self, previous: &Self) -> bool {
+        let avatar = |c: CompanionScene<'_>| (c.model, c.dock, c.focus, c.progress, c.fullscreen);
+        self.geometry != previous.geometry
+            || self.focus != previous.focus
+            || self.sky != previous.sky
+            || self.generated != previous.generated
+            || self.restore != previous.restore
+            || self.companion.map(avatar) != previous.companion.map(avatar)
+            || self.target != previous.target
+            || self
+                .pixels
+                .as_ref()
+                .is_some_and(|ps| ps.iter().any(|p| p.bytes.is_some()))
+            || !self.updates.is_empty()
+    }
+
     fn companion(&self) -> Option<CompanionScene<'_>> {
         let mut c = self.companion?;
         c.target = self.target.as_ref().map(|(f, id)| (*f, id.as_str()));
@@ -216,6 +247,8 @@ pub(super) fn run(
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
             requests.send(tick(&backend, Vec::new()))?;
             let mut scene = replies.recv()?;
+            let mut revision = 1u64;
+            let mut pending = None;
             let mut ready = true;
             let mut restored = scene.restore;
             while !stop.load(Ordering::Relaxed) && o.frames.is_none_or(|n| backend.frames < n) {
@@ -273,24 +306,36 @@ pub(super) fn run(
                     backend.restore_aether(&input, scene.generated);
                     restored = scene.restore;
                 }
-                backend.prepare_scan(scene.focus.as_deref(), ready);
+                backend.prepare_scan(scene.focus.as_deref(), ready, revision);
                 if let Some(block) = scene.generated {
                     backend.present_with_aether(&input, block)?;
                 } else {
                     backend.present(&input)?;
                 }
-                if backend.scene_locked() {
-                    ready = false;
-                    continue;
-                }
-                ready = match replies.try_recv() {
-                    Ok(new) => {
-                        scene = new;
-                        true
-                    }
-                    Err(TryRecvError::Empty) => false,
-                    Err(TryRecvError::Disconnected) => break,
+                let next = match pending.take() {
+                    Some(new) => Some(new),
+                    None => match replies.try_recv() {
+                        Ok(new) => Some(new),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => break,
+                    },
                 };
+                ready = false;
+                if let Some(new) = next {
+                    if new.structure_changed(&scene) {
+                        // Removed UI and protected controls must replace the old
+                        // scene before it can be sampled for another scan.
+                        backend.invalidate_scene()?;
+                    } else if backend.scene_locked() {
+                        pending = Some(new);
+                        continue;
+                    }
+                    if new.invalidates(&scene) {
+                        revision = revision.wrapping_add(1);
+                    }
+                    scene = new;
+                    ready = true;
+                }
             }
             Ok(())
         })();

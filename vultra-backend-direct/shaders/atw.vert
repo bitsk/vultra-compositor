@@ -49,8 +49,10 @@ void main() {
         vec3 world=rotate_ray(warp.rotation,ray);
         vec3 normal=cross(warp.focus_down.xyz,warp.focus_right.xyz);
         float den=dot(world,normal),dist=-dot(warp.focus_offset.xyz,normal);
-        vec2 base=.5+vec2(dot(warp.focus_offset.xyz,warp.focus_right.xyz),dot(warp.focus_offset.xyz,warp.focus_down.xyz));
-        focus_uv[c]=sign(dist)*vec3(base*den+dist*vec2(dot(world,warp.focus_right.xyz),dot(world,warp.focus_down.xyz)),den);
+        vec3 du=warp.focus_right.xyz/warp.focus_right.w;
+        vec3 dv=warp.focus_down.xyz/warp.focus_down.w;
+        vec2 base=.5+vec2(dot(warp.focus_offset.xyz,du),dot(warp.focus_offset.xyz,dv));
+        focus_uv[c]=sign(dist)*vec3(base*den+dist*vec2(dot(world,du),dot(world,dv)),den);
 #endif
     }
 }

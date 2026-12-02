@@ -15,7 +15,8 @@ layout(set=0,binding=3) uniform sampler2D original_focus;
 layout(location=0) out vec4 colour;
 bool inside(vec2 uv) { return all(greaterThanEqual(uv,vec2(0))) && all(lessThanEqual(uv,vec2(1))); }
 void main() {
-    if (!inside(lens_uv[0]) && !inside(lens_uv[1]) && !inside(lens_uv[2])) {
+    bool unity=dot(warp.delta.xyz,warp.delta.xyz)==0.;
+    if (!unity && !inside(lens_uv[0]) && !inside(lens_uv[1]) && !inside(lens_uv[2])) {
         colour=vec4(0.,0.,0.,1.);
         return;
     }
@@ -27,15 +28,22 @@ void main() {
         vec2 old=history_uv[c];
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,
                              warp.eye_rect.xy+half_texel,warp.eye_rect.xy+warp.eye_rect.zw-half_texel);
-        vec4 panel=dot(warp.delta.xyz,warp.delta.xyz)==0.
+        vec4 panel=unity
             ? texelFetch(history,ivec2(gl_FragCoord.xy),0)
             : textureLod(history,sample_uv,0.);
         rgb[c]=panel[c];
         if (warp.grid.w!=0 && panel.a>=1. && h.z>0. && inside(uv)) {
-            vec4 t=textureGrad(original_focus,uv,(dx.xy-uv*dx.z)/h.z,(dy.xy-uv*dy.z)/h.z);
-            if (t.a==1.) rgb[c]=premult_channel(t[c],t.a,warp.grid.w);
+            vec2 du=(dx.xy-uv*dx.z)/h.z, dv=(dy.xy-uv*dy.z)/h.z;
+            vec2 logical=warp.origin.zw;
+            vec2 q=(abs(uv-.5)-.5)*logical+warp.focus_offset.w;
+            float edge=min(max(q.x,q.y),0.)+length(max(q,0.))-warp.focus_offset.w;
+            float footprint=max(length(du*logical),length(dv*logical));
+            if (edge < -2.*max(footprint,1.e-4)) {
+                vec4 t=textureGrad(original_focus,uv,du,dv);
+                if (t.a==1.) rgb[c]=premult_channel(t[c],1.,warp.grid.w);
+            }
         }
-        if (!inside(old) || !inside(lens_uv[c])) rgb[c]=0.;
+        if (!unity && (!inside(old) || !inside(lens_uv[c]))) rgb[c]=0.;
     }
     colour=vec4(rgb,1.);
 }

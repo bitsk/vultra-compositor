@@ -53,6 +53,7 @@ pub struct Backend {
     capture: Option<crate::atw_capture::Capture>,
     focus_id: Option<String>,
     scene_ready: bool,
+    revision: u64,
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
     renderer: DirectRenderer,
@@ -172,6 +173,7 @@ impl Backend {
             job: None,
             focus_id: None,
             scene_ready: true,
+            revision: 0,
             camera,
             panoramas: [panorama, None, None],
             packaged_materials: [None; 3],
@@ -199,9 +201,21 @@ impl Backend {
     pub fn scene_locked(&self) -> bool {
         self.job.is_some()
     }
-    pub fn prepare_scan(&mut self, focus: Option<&str>, scene_ready: bool) {
+    pub fn invalidate_scene(&mut self) -> Result<()> {
+        if self.job.take().is_some() {
+            self.display.hold_inputs(false);
+            self.display.drain()?;
+        }
+        if let Some(atw) = &mut self.atw {
+            atw.invalidate();
+        }
+        Ok(())
+    }
+
+    pub fn prepare_scan(&mut self, focus: Option<&str>, scene_ready: bool, revision: u64) {
         self.focus_id = focus.map(str::to_owned);
         self.scene_ready = scene_ready;
+        self.revision = revision;
     }
     pub fn finish(&mut self) -> Result<()> {
         self.display.hold_inputs(false);
@@ -605,14 +619,33 @@ impl Backend {
             self.last_head = Some((centre, poses[0].rotation));
             let physical = scan.as_ref().map_or(f.period_ns, |s| s.physical_period_ns);
             let full_cost = self.atw.as_ref().map_or(0, |a| a.last_scene_gpu_ns as i64);
+            let settled = !camera_selected
+                && projections.is_none()
+                && now.duration_since(self.changed) >= Duration::from_millis(600)
+                && now.duration_since(self.pano_changed) >= Duration::from_millis(600)
+                && scene.companion.and_then(|c| c.deictic_target()).is_none();
+            let static_source = mature.is_some_and(|(old, _)| {
+                settled
+                    && old.settled
+                    && old.revision == self.revision
+                    && f.predicted_ns.saturating_sub(old.predicted) < 350_000_000
+                    && old.near(&poses, 1.5, 0.002)
+                    && old.presentation.map(|p| (p.model, p.halo_progress))
+                        == companion.map(|p| (p.model, p.halo_progress))
+            });
+            let produce = self.job.is_none()
+                && self.scene_ready
+                && !static_source
+                && full_cost > physical * 3 / 4;
             let reuse = mature.filter(|(old, _)| {
                 old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
-                    && (self.job.is_some() || !self.scene_ready || full_cost > physical * 3 / 4)
+                    && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
+                    && old.near(&poses, 6., 0.010)
+                    && (static_source || self.job.is_some() || !self.scene_ready || produce)
             });
-            let capturing = reuse.is_none()
-                || (self.job.is_none() && self.scene_ready && full_cost > physical * 3 / 4);
+            let capturing = reuse.is_none() || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
                     .focus_core(&eyes, focus.as_ref(), &surfaces, projections.is_some())
@@ -620,6 +653,8 @@ impl Backend {
                 [None; 2]
             };
             let source = Source {
+                revision: self.revision,
+                settled,
                 clear,
                 presentation: companion,
                 sensor_ns: scan.as_ref().map_or(0, |s| s.sensor_sample_ns),
@@ -635,7 +670,7 @@ impl Backend {
                 }),
             };
             let stats = if let Some((old, view)) = reuse {
-                if self.job.is_none() && self.scene_ready && full_cost > physical * 3 / 4 {
+                if produce {
                     let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
                         .clamp(4, 24) as u32;
                     self.atw.as_mut().unwrap().reserve(old.frame);
@@ -696,17 +731,15 @@ impl Backend {
                     }
                 }
                 begin(true);
-                let atw = self.atw.as_ref().unwrap();
+                let atw = self.atw.as_mut().unwrap();
                 core_pixels = self.renderer.warp(
                     f.cmd,
                     slot,
                     &eyes,
                     old,
-                    atw.texture(view),
-                    atw.optics(),
-                    atw.slope,
+                    view,
+                    atw,
                     focus.as_ref(),
-                    self.atw.as_ref().unwrap().grid,
                     extent,
                 )?;
                 warped = Some(old);
@@ -740,6 +773,9 @@ impl Backend {
             self.display.hold_inputs(false);
             begin(false);
             self.last_head = None;
+            if let Some(atw) = &mut self.atw {
+                atw.invalidate();
+            }
             (crate::VisibilityStats::default(), None)
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
@@ -772,7 +808,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -809,7 +845,9 @@ impl Backend {
                 }),
                 u8::from(self.renderer.atw_focus.is_some()),
                 core_pixels[0],
-                core_pixels[1]
+                core_pixels[1],
+                self.revision,
+                src.map_or(0, |s| s.revision)
             );
         }
         self.display.present()?;

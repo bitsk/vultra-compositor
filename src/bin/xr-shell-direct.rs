@@ -313,7 +313,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 backend.restore_aether(&scene, generated);
                 restore_serial = current_restore_serial;
             }
-            backend.prepare_scan(d.focus_quad_window(), true);
+            backend.prepare_scan(d.focus_quad_window(), true, backend.frames);
             if let Some(block) = generated {
                 backend.present_with_aether(&scene, block)?;
             } else {

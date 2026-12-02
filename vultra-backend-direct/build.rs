@@ -174,6 +174,7 @@ fn main() {
             ][..],
         ),
     ] {
+        println!("cargo:rerun-if-changed=shaders/{source}");
         let mut command = Command::new(&compiler);
         command.args(["-V", "--target-env", "vulkan1.1"]);
         command.args(flags);

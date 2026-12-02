@@ -36,11 +36,31 @@ pub(crate) struct Source {
     pub poses: [Pose; 2],
     pub focus: Option<Frame>,
     pub focus_key: u64,
+    pub revision: u64,
+    pub settled: bool,
     pub presentation: Option<xr_agent_avatar::Presentation>,
     pub sensor_ns: i64,
     pub packets: u64,
     pub camera_until: i64,
     pub clear: [Option<vk::Rect2D>; 2],
+}
+impl Source {
+    // Rotation-only history cannot fill disocclusions caused by translation.
+    // Restrict reuse to short measured excursions from the actual rendered eyes.
+    pub fn near(&self, poses: &[Pose; 2], rotation_degrees: f32, distance_m: f32) -> bool {
+        let max_sine = (0.5 * rotation_degrees.to_radians()).sin();
+        self.poses.iter().zip(poses).all(|(a, b)| {
+            let q = relative(a.rotation, b.rotation);
+            let shift = a
+                .position
+                .iter()
+                .zip(b.position)
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>();
+            q[..3].iter().map(|x| x * x).sum::<f32>() <= max_sine * max_sine
+                && shift <= distance_m * distance_m
+        })
+    }
 }
 impl HistoryImage {
     fn new(gpu: &Rc<Gpu>, extent: vk::Extent2D, format: vk::Format) -> Result<Self> {
@@ -103,8 +123,96 @@ impl Drop for HistoryImage {
         }
     }
 }
+// Keep exactly the driver's native triangle split and calibration vertices in
+// the focused window. A contiguous native strip spans the panel's whole width;
+// crop its rows and columns to the physical scissor instead. The two scan slots
+// own independent host-coherent index buffers and reuse matching crops.
+struct FocusMesh {
+    base: u32,
+    x: Vec<f32>,
+    y: Vec<f32>,
+    slots: Vec<(Buffer, Option<[usize; 4]>, u32)>,
+}
+impl FocusMesh {
+    fn new(gpu: &Rc<Gpu>, vertices: &[[f32; 8]], grid: [i32; 3]) -> Result<Self> {
+        let [base, cols, rows] = grid.map(|v| v as usize);
+        let x = (0..cols).map(|i| vertices[base + i][0]).collect();
+        let y = (0..rows).map(|i| vertices[base + i * cols][1]).collect();
+        let n = (2 * cols + 2) * (rows - 1);
+        let slots = (0..2)
+            .map(|_| {
+                Ok((
+                    Buffer::host(
+                        gpu.clone(),
+                        (4 * n) as u64,
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                    )?,
+                    None,
+                    0,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            base: base as u32,
+            x,
+            y,
+            slots,
+        })
+    }
+    fn indices(&mut self, index: usize, eye: &Eye, clip: vk::Rect2D) -> Result<(vk::Buffer, u32)> {
+        let view = eye.viewport;
+        let edges = |offset: i32, extent: u32, origin: i32, size: u32| {
+            [
+                2. * ((offset - origin) as f32 - 1.) / (size as f32) - 1.,
+                2. * ((offset - origin) as f32 + extent as f32 + 1.) / (size as f32) - 1.,
+            ]
+        };
+        let x = edges(
+            clip.offset.x,
+            clip.extent.width,
+            view.offset.x,
+            view.extent.width,
+        );
+        let y = edges(
+            clip.offset.y,
+            clip.extent.height,
+            view.offset.y,
+            view.extent.height,
+        );
+        let [a, b, c, d] = eye.panel_rotation;
+        let crop = |v: &[f32], m: f32, n: f32| {
+            let lo = m * x[0] + n * y[0];
+            let hi = m * x[1] + n * y[1];
+            [
+                v.partition_point(|&v| v < lo.min(hi)).saturating_sub(1),
+                v.partition_point(|&v| v <= lo.max(hi)).min(v.len() - 1),
+            ]
+        };
+        let [left, right] = crop(&self.x, a, b);
+        let [top, bottom] = crop(&self.y, c, d);
+        let key = [left, right, top, bottom];
+        let (buffer, cached, count) = &mut self.slots[index];
+        if *cached != Some(key) {
+            let cols = self.x.len() as u32;
+            let mut strip = Vec::with_capacity((bottom - top) * (2 * (right - left + 1) + 2));
+            for row in top..bottom {
+                let start = self.base + row as u32 * cols;
+                strip.push(start + left as u32);
+                for col in left..=right {
+                    strip.extend([start + col as u32, start + cols + col as u32]);
+                }
+                strip.push(start + cols + right as u32);
+            }
+            buffer.write(unsafe { bytes(&strip) })?;
+            *count = u32::try_from(strip.len())?;
+            *cached = Some(key);
+        }
+        Ok((buffer.handle, *count))
+    }
+}
 pub(crate) struct Atw {
     images: Vec<HistoryImage>,
+    focus_mesh: [FocusMesh; 2],
     next: usize,
     pub grid: [[i32; 3]; 2],
     lut: HistoryImage,
@@ -160,6 +268,10 @@ impl Atw {
             )?
         };
         Ok(Self {
+            focus_mesh: [
+                FocusMesh::new(gpu, vertices, grid[0])?,
+                FocusMesh::new(gpu, vertices, grid[1])?,
+            ],
             lut,
             staging,
             sampler,
@@ -246,6 +358,11 @@ impl Atw {
             );
         }
         self.uploaded = true;
+    }
+    pub fn invalidate(&mut self) {
+        for image in &mut self.images {
+            image.source = None;
+        }
     }
     pub fn mature(&mut self, status: &Scanout) -> Option<(Source, vk::ImageView)> {
         if status.gpu_valid != 0
@@ -468,18 +585,21 @@ impl DirectRenderer {
     pub(crate) fn warp(
         &mut self,
         cmd: vk::CommandBuffer,
-        slot: usize,
+        flight: usize,
         eyes: &[Eye; 2],
         source: Source,
-        history: Texture,
-        optics: Texture,
-        slope: f32,
+        view: vk::ImageView,
+        atw: &mut Atw,
         focus: Option<&Surface>,
-        grid: [[i32; 3]; 2],
+
         extent: vk::Extent2D,
     ) -> Result<[u64; 2]> {
         let mut core_pixels = [0; 2];
-        let slot = &self.warp_slots[slot];
+        let slot = &self.warp_slots[flight];
+        let history = atw.texture(view);
+        let optics = atw.optics();
+        let slope = atw.slope;
+        let grid = atw.grid;
         let d = &self.graphics.gpu.device;
         let layouts = [self.graphics.descriptors; 2];
         let sets = unsafe {
@@ -529,10 +649,14 @@ impl DirectRenderer {
                     u.grid[3] |= 4;
                 }
                 for k in 0..3 {
-                    u.right[k] = s.frame.right[k] / s.frame.size[0];
-                    u.down[k] = s.frame.down[k] / s.frame.size[1];
+                    u.right[k] = s.frame.right[k];
+                    u.down[k] = s.frame.down[k];
                     u.offset[k] = eye.origin[k] - s.frame.position[k];
                 }
+                u.origin[2..].copy_from_slice(&s.frame.logical);
+                u.offset[3] = s.corner_radius_px;
+                u.right[3] = s.frame.size[0];
+                u.down[3] = s.frame.size[1];
             }
             let offset = slot.stride * i as u64;
             slot.uniform
@@ -592,6 +716,7 @@ impl DirectRenderer {
                         max_depth: 1.,
                     }],
                 );
+                d.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
                 let draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
                     d.cmd_bind_pipeline(
                         cmd,
@@ -601,7 +726,7 @@ impl DirectRenderer {
                     d.cmd_set_scissor(cmd, 0, &[clip]);
                     d.cmd_draw_indexed(cmd, count, 1, first, 0, 0);
                 };
-                let Some((clip, start, len)) =
+                let Some((clip, _, _)) =
                     focus.and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
                 else {
                     draw(21, rect, first, count);
@@ -610,6 +735,9 @@ impl DirectRenderer {
                 for outside in crate::outside_window(rect, clip, false) {
                     draw(21, outside, first, count);
                 }
+                let (buffer, len) = atw.focus_mesh[i].indices(flight, eye, clip)?;
+                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                let start = 0;
                 let fast = source.clear[i].and_then(|old| {
                     let [l, r, t, b] = eye.fov;
                     let xx = l.abs().max(r.abs());

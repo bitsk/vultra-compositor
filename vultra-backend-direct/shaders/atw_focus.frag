@@ -14,6 +14,6 @@ float component(int c,vec3 p){
     vec2 uv=p.xy/p.z;
     vec3 dx=dFdx(p),dy=dFdy(p);
     vec4 v=textureGrad(original_focus,uv,(dx.xy-uv*dx.z)/p.z,(dy.xy-uv*dy.z)/p.z);
-    return premult_channel(v[c],v.a,warp.grid.w);
+    return premult_channel(v[c],1.,warp.grid.w);
 }
 void main(){colour=vec4(component(0,planes[0]),component(1,planes[1]),component(2,planes[2]),1.);}
