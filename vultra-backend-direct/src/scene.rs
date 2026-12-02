@@ -170,6 +170,10 @@ pub(crate) struct Scene {
 pub struct VisibilityStats {
     pub outside_both_eyes: usize,
     pub joined_static_patches: usize,
+    pub occluded: [usize; 2],
+    pub generic_windows: usize,
+    pub planar_windows: usize,
+    pub opaque_cores: usize,
     pub visible: usize,
     pub overwrites_panel: bool,
     pub optical_draws: usize,

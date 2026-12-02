@@ -527,8 +527,10 @@ impl Drop for OwnershipBatch {
     }
 }
 /// A descriptor user retains this view until its submission fence has retired.
-pub struct SampledDmabuf(Rc<Image>);
+pub struct SampledDmabuf(Rc<Image>, [u32; 2], f32);
 impl SampledDmabuf {
+    pub fn opaque_cells(&self) -> [u32; 2] { self.1 }
+    pub fn texel_uv(&self) -> f32 { self.2 }
     pub fn opaque(&self) -> bool {
         self.0.opaque
     }
@@ -559,7 +561,7 @@ impl DmabufStream {
     pub fn sample(&self, id: &str) -> Result<SampledDmabuf> {
         self.external
             .get(id)
-            .map(|s| SampledDmabuf(Rc::clone(&s.image)))
+            .map(|s| SampledDmabuf(Rc::clone(&s.image), s.frame.opaque_cells, 1. / s.frame.image.width.min(s.frame.image.height) as f32))
             .context("window has no acquired DMA-BUF")
     }
 

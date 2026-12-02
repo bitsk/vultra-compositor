@@ -190,7 +190,7 @@ fn optical_tiles_partition_odd_viewports_without_losing_a_ray_hit() {
             surfaces.push(s);
         }
     }
-    let regions = grid.regions(&eye, &surfaces, true).unwrap();
+    let regions = grid.regions(&eye, &surfaces, true, None).unwrap();
     assert!(regions.len() > 1);
     let mut ownership = vec![0u8; 65 * 63];
     for r in regions {
@@ -235,8 +235,8 @@ fn optical_tiles_partition_odd_viewports_without_losing_a_ray_hit() {
     for (i, s) in overlapping.iter_mut().enumerate() {
         s.frame.position[2] -= i as f32 * 0.001;
     }
-    assert!(grid.regions(&eye, &overlapping, true).is_err());
-    let ordered = grid.regions(&eye, &overlapping, false).unwrap();
+    assert!(grid.regions(&eye, &overlapping, true, None).is_err());
+    let ordered = grid.regions(&eye, &overlapping, false, None).unwrap();
     assert!(ordered.iter().all(|region| region.ordered));
     assert_eq!(
         ordered
@@ -462,5 +462,42 @@ fn cropped_native_rows_cover_every_raster_sample_for_each_panel_rotation() {
             }
             assert!(count < rows.full().1);
         }
+    }
+}
+
+#[test]
+fn stereo_culling_requires_filtered_occlusion_of_every_rgb_ray() {
+    let vertices = [
+        [-1.,-1.,-0.003,0.,0.,0.,0.003,0.],
+        [-1.,1.,-0.003,1.,0.,1.,0.003,1.],
+        [1.,-1.,0.997,0.,1.,0.,1.003,0.],
+        [1.,1.,0.997,1.,1.,1.,1.003,1.],
+    ];
+    let grid=OpticalGrid::new(&vertices,&[0,1,2,3],0,4,[1.,0.,0.,1.],&mut vec![]).unwrap();
+    for mut eye in eyes(){
+        eye.viewport.extent=vk::Extent2D{width:1800,height:1800};
+        let mut front=island(0.)[0];
+        front.island=None;
+        front.frame=Frame::new([0.,0.,-1.],[1.75,1.75],[1400.,1400.],[0.;3]);
+        front.texture=Some(Texture{view:vk::ImageView::null(),sampler:vk::Sampler::null()});
+        front.coverage.solid =[0x7e7e7e00,0x007e7e7e];
+        front.coverage.texel_uv = 1./1400.;
+        let mut back=front;
+        back.frame=Frame::new([0.,0.,-2.],[0.25,0.25],[300.,300.],[0.;3]);
+        let count=|front,back,enabled:bool|{
+            let mut culled=0;
+            let regions=grid.regions(&eye,&[front,back],false,enabled.then_some(&mut culled)).unwrap();
+            (culled, regions.iter().map(|r|r.surfaces.len()).sum::<usize>())
+        };
+        assert_eq!(count(front,back,false),(0,2));
+        assert_eq!(count(front,back,true),(1,1));
+        let mut hole=front;
+        hole.coverage.solid[1]&=!(1<<4);
+        assert_eq!(count(hole,back,true),(0,2));
+        let mut transparent=front;
+        transparent.tint[3]=0.9;
+        assert_eq!(count(transparent,back,true),(0,2));
+        back.frame.position[2] = -1.;
+        assert_eq!(count(front,back,true),(0,2));
     }
 }

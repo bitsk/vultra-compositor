@@ -145,7 +145,7 @@ fn export_single_windows(prefix: &str, grids: &[OpticalGrid; 2], half: u32) -> R
                     let (first, n) = grid.full_range();
                     draw(eye.viewport, first, n, 1);
                 } else {
-                    for r in grid.regions(&eye, &[surface], false)? {
+                    for r in grid.regions(&eye, &[surface], false, None)? {
                         draw(
                             r.scissor,
                             r.first,
@@ -218,7 +218,7 @@ fn export_tiles(
             .enumerate()
             .filter_map(|(k, tri)| tri_key(tri).map(|key| (key, k)))
             .collect();
-        for r in grid.regions(&eye, &fixture, false)? {
+        for r in grid.regions(&eye, &fixture, false, None)? {
             let mut first = usize::MAX;
             let mut end = 0;
             for k in packed[r.first as usize..(r.first + r.count) as usize]

@@ -445,6 +445,7 @@ pub struct DirectRenderer {
     vertices: Buffer,
     indices: Buffer,
     grids: [OpticalGrid; 2],
+    scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
     slots: Vec<Slot>,
 }
@@ -554,6 +555,7 @@ impl DirectRenderer {
             vertices,
             indices,
             grids,
+            scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref() != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
             slots,
         })
@@ -614,8 +616,8 @@ impl DirectRenderer {
     ) -> Result<VisibilityStats> {
         let (visible, mut stats) = Scene::visible(eyes, surfaces);
         let regions = [
-            self.grids[0].regions(&eyes[0], &visible, projections.is_some())?,
-            self.grids[1].regions(&eyes[1], &visible, projections.is_some())?,
+            self.grids[0].regions(&eyes[0], &visible, projections.is_some(), self.scene_optimizations.then_some(&mut stats.occluded[0]))?,
+            self.grids[1].regions(&eyes[1], &visible, projections.is_some(), self.scene_optimizations.then_some(&mut stats.occluded[1]))?,
         ];
         let capacity = 2 + regions
             .iter()
@@ -854,7 +856,7 @@ impl DirectRenderer {
                     };
                     let planar = texture.is_some()
                         && surface.frame.curve == 0.
-                        && !surface.glass_edge
+                        && (!surface.glass_edge || self.scene_optimizations)
                         && matches!(surface.effect, SurfaceEffect::None);
                     let pipeline = match (group, planar) {
                         (_, _) if backdrop => {
@@ -893,11 +895,11 @@ impl DirectRenderer {
                         pipeline: pipelines[i],
                         core: if cores
                             && pipelines[i] == 10
-                            && region.surfaces[i].coverage.encoding
-                                == hyperspace_scene::coverage::SampleEncoding::Opaque
+                            && (region.surfaces[i].coverage.encoding == hyperspace_scene::coverage::SampleEncoding::Opaque
+                            || self.scene_optimizations && region.surfaces[i].coverage.has_solid())
                             && region.surfaces[i].tint[3] == 1.
                         {
-                            grid.opaque_core(eye, &region.surfaces[i])
+                            grid.opaque_core(eye, &region.surfaces[i], self.scene_optimizations)
                         } else {
                             None
                         },
@@ -909,6 +911,8 @@ impl DirectRenderer {
                         count,
                     });
                     stats.optical_draws += 1;
+                    stats.generic_windows += usize::from(pipelines[i] == 4);
+                    stats.planar_windows += usize::from(pipelines[i] == 10);
                     stats.ordered_draws += usize::from(!ranked);
                     stats.submitted_indices += u64::from(count);
                     stats.surface_pixels[eye_index] +=
@@ -1043,6 +1047,7 @@ impl DirectRenderer {
                             16,
                             z(i),
                         );
+                        stats.opaque_cores += 1;
                         stats.optical_draws += 1;
                         stats.submitted_indices += u64::from(count);
                     }

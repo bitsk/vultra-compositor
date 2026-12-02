@@ -394,6 +394,8 @@ fn depth_order(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) -> 
 #[derive(Clone, Copy)]
 struct Tile {
     uv: Bounds,
+    // Max absolute optical du, dv per grid cell on either screen axis.
+    gradient: [f32; 2],
     start: u32,
     end: u32,
 }
@@ -401,6 +403,7 @@ impl Tile {
     fn empty() -> Self {
         Self {
             uv: Bounds::empty(),
+            gradient: [0.; 2],
             start: u32::MAX,
             end: 0,
         }
@@ -409,6 +412,7 @@ impl Tile {
         if b.end == 0 {
             return;
         }
+        self.gradient = std::array::from_fn(|j| self.gradient[j].max(b.gradient[j]));
         self.start = self.start.min(b.start);
         self.end = self.end.max(b.end);
         self.uv.point(b.uv.lo);
@@ -522,6 +526,26 @@ impl OpticalGrid {
                     v[7],
                 ]
             });
+            // Native triangle interpolation is affine in panel pixels. Bound
+            // each channel's x/y derivative before any polygon clipping.
+            let ax = p[1][0] - p[0][0];
+            let ay = p[1][1] - p[0][1];
+            let bx = p[2][0] - p[0][0];
+            let by = p[2][1] - p[0][1];
+            let det = (ax * by - ay * bx).abs();
+            let gradient = std::array::from_fn::<_, 2, _>(|j| {
+                if det <= f32::EPSILON {
+                    return f32::INFINITY;
+                }
+                [2 + j, 4 + j, 6 + j]
+                    .into_iter()
+                    .map(|k| {
+                        let a = p[1][k] - p[0][k];
+                        let b = p[2][k] - p[0][k];
+                        (a * by - b * ay).abs().max((ax * b - bx * a).abs()) / det
+                    })
+                    .fold(0., f32::max)
+            });
             let span = |i: usize| {
                 let min = p.iter().map(|v| v[i]).fold(f32::INFINITY, f32::min);
                 let max = p.iter().map(|v| v[i]).fold(f32::NEG_INFINITY, f32::max);
@@ -549,6 +573,7 @@ impl OpticalGrid {
                             _ => node.push(k..k + 1),
                         }
                     }
+                    t.gradient = std::array::from_fn(|j| t.gradient[j].max(gradient[j]));
                     for p in &a {
                         for channel in [2, 4, 6] {
                             t.uv.point([p[channel], p[channel + 1]]);
@@ -701,49 +726,92 @@ impl OpticalGrid {
         (root.start, root.end - root.start)
     }
 
-    /// The projective image of a ray rectangle on a front-facing plane is
-    /// bounded by its four corners. Include all three calibrated rays and an
-    /// entire tile's source footprint as a guard for the SDF derivative.
+    /// The tile bounds enclose all three calibrated rays. A homography over a
+    /// forward-facing planar footprint attains its extrema at its four corners.
+    fn proves_solid(eye: &Eye, surface: &Surface, tile: Tile, optimized: bool) -> bool {
+        let f = surface.frame;
+        if f.curve != 0.
+            || surface.tint[3] != 1.
+            || surface.texture.is_none()
+            || !matches!(surface.effect, crate::SurfaceEffect::None)
+            || !surface.coverage.has_solid()
+        {
+            return false;
+        }
+        let [u0, v0, u1, v1] = tile.uv.shader_bounds();
+        if u0 < 0. || v0 < 0. || u1 > 1. || v1 > 1. {
+            return false;
+        }
+        let q = [eye.rotation[0], eye.rotation[1], eye.rotation[2]];
+        let [left, right, up, down] = eye.fov;
+        let mut extent = Bounds::empty();
+        let normal = f.normal();
+        let mut max_travel = 0f32;
+        let mut min_cos = f32::INFINITY;
+        let mut max_ray = 0f32;
+        for u in [u0, u1] {
+            for v in [v0, v1] {
+                let dir = [left + (right - left) * u, up + (down - up) * v, -1.];
+                let ray = add(
+                    dir,
+                    scale(
+                        cross(q, add(cross(q, dir), scale(dir, eye.rotation[3]))),
+                        2.,
+                    ),
+                );
+                let Some((xy, travel)) = f.project(eye.origin, ray) else {
+                    return false;
+                };
+                // The corner denominators have one sign on a forward-facing plane.
+                let incidence = dot(ray, normal).abs();
+                min_cos = min_cos.min(incidence);
+                max_travel = max_travel.max(travel);
+                max_ray = max_ray.max(dot(ray, ray).sqrt());
+                extent.point(xy);
+            }
+        }
+        let span = std::array::from_fn::<_, 2, _>(|j| extent.hi[j] - extent.lo[j]);
+        let pixels = eye.viewport.extent.width.min(eye.viewport.extent.height) as f32;
+        let step = (tile.gradient[0] * (right - left)).hypot(tile.gradient[1] * (down - up))
+            * CELLS as f32
+            / pixels;
+        // For P=origin+t*ray on n.P=d, dP=t*(dr-ray*(n.dr)/(n.ray)).
+        // The closest denominator and longest ray occur at footprint corners.
+        let world_step = max_travel * step * (1. + max_ray / min_cos);
+        let tex_step = world_step / f.size[0].min(f.size[1]);
+        let sdf_step = world_step * (f.logical[0] / f.size[0]).max(f.logical[1] / f.size[1]);
+        let margin = surface.corner_radius_px.max(0.)
+            + 1.
+            + if optimized {
+                2. * sdf_step
+            } else {
+                span[0].hypot(span[1])
+            };
+        if !(0..2).all(|j| extent.lo[j] > margin && extent.hi[j] < f.logical[j] - margin) {
+            return false;
+        }
+        if surface.coverage.fully_solid() {
+            return true;
+        }
+        let guard = 4. * tex_step.max(surface.coverage.texel_uv) + tex_step;
+        surface.coverage.solid_rect([
+            extent.lo[0] / f.logical[0] - guard,
+            extent.lo[1] / f.logical[1] - guard,
+            extent.hi[0] / f.logical[0] + guard,
+            extent.hi[1] / f.logical[1] + guard,
+        ])
+    }
+
     pub(crate) fn opaque_core(
         &self,
         eye: &Eye,
         surface: &Surface,
+        optimized: bool,
     ) -> Option<(vk::Rect2D, u32, u32)> {
-        let f = surface.frame;
-        let q = [eye.rotation[0], eye.rotation[1], eye.rotation[2]];
-        let [left, right, up, down] = eye.fov;
         for (level, tiles) in self.levels[..=FOOTPRINT_LEVEL].iter().enumerate() {
             let side = 1u32 << level;
             for (i, tile) in tiles.iter().enumerate() {
-                let [u0, v0, u1, v1] = tile.uv.shader_bounds();
-                if tile.end == 0 || u0 < 0. || v0 < 0. || u1 > 1. || v1 > 1. {
-                    continue;
-                }
-                let mut extent = Bounds::empty();
-                let mut corners = 0;
-                for u in [u0, u1] {
-                    for v in [v0, v1] {
-                        let dir = [left + (right - left) * u, up + (down - up) * v, -1.];
-                        let ray = add(
-                            dir,
-                            scale(
-                                cross(q, add(cross(q, dir), scale(dir, eye.rotation[3]))),
-                                2.,
-                            ),
-                        );
-                        if let Some((xy, _)) = f.project(eye.origin, ray) {
-                            extent.point(xy);
-                            corners += 1;
-                        }
-                    }
-                }
-                let margin = surface.corner_radius_px.max(0.)
-                    + 1.
-                    + (extent.hi[0] - extent.lo[0]).hypot(extent.hi[1] - extent.lo[1]);
-                if corners != 4
-                    || !(0..2)
-                        .all(|j| extent.lo[j] > margin && extent.hi[j] < f.logical[j] - margin)
-                {
+                if tile.end == 0 || !Self::proves_solid(eye, surface, *tile, optimized) {
                     continue;
                 }
                 // Keep derivative helper lanes inside the proven optical cell.
@@ -777,11 +845,40 @@ impl OpticalGrid {
         None
     }
 
+    /// Cull a whole rear surface only when every calibrated optical tile it
+    /// could touch lies inside one nearer, fully covered foreground layer.
+    fn hides(
+        &self,
+        eye: &Eye,
+        front: &(Projection, Surface),
+        back: &(Projection, Surface),
+    ) -> bool {
+        let (f, b) = (&front.0, &back.0);
+        if !front.1.coverage.has_solid()
+            || front.1.texture.is_none()
+            || !(0..2).all(|i| f.uv.lo[i] < b.uv.lo[i] && b.uv.hi[i] < f.uv.hi[i])
+            || !(f.depth[1] + 2e-5 * (1. + f.depth[1].abs() + b.depth[0].abs()) < b.depth[0])
+        {
+            return false;
+        }
+        let mut hit = false;
+        for tile in &self.levels[FOOTPRINT_LEVEL] {
+            if tile.end != 0 && tile.uv.includes(&b.uv) {
+                hit = true;
+                if !Self::proves_solid(eye, &front.1, *tile, true) {
+                    return false;
+                }
+            }
+        }
+        hit
+    }
+
     pub fn regions(
         &self,
         eye: &Eye,
         surfaces: &[Surface],
         projections: bool,
+        occluded: Option<&mut usize>,
     ) -> Result<Vec<OpticalRegion>> {
         let candidates: Vec<_> = surfaces
             .iter()
@@ -793,10 +890,15 @@ impl OpticalGrid {
             })
             .collect();
         let root = self.levels[0][0];
-        let visible: Vec<_> = candidates
+        let mut visible: Vec<_> = candidates
             .iter()
             .filter(|(p, _)| root.uv.includes(&p.uv))
             .collect();
+        if let Some(occluded) = occluded {
+            let before = visible.len();
+            visible.retain(|back| !candidates.iter().any(|front| self.hides(eye, front, back)));
+            *occluded = before - visible.len();
+        }
         if !projections {
             let groups = depth_groups(eye, root.uv, &visible);
             let mut regions = Vec::new();
@@ -959,6 +1061,7 @@ mod order_tests {
                 lo: [0.49, 0.49],
                 hi: [0.51, 0.51],
             },
+            gradient: [1. / 64.; 2],
             start: 17,
             end: 35,
         };
@@ -982,8 +1085,13 @@ mod order_tests {
             index_count: 0,
         };
         let mut window = surface([0., 0., -1.], 0., 0.);
+        window.texture = Some(crate::Texture {
+            view: vk::ImageView::null(),
+            sampler: vk::Sampler::null(),
+        });
+        window.coverage.solid = [u32::MAX; 2];
         window.corner_radius_px = 20.;
-        let (rect, first, count) = grid.opaque_core(&eye, &window).unwrap();
+        let (rect, first, count) = grid.opaque_core(&eye, &window, true).unwrap();
         assert_eq!((first, count), (17, 18));
         assert_eq!(
             (
@@ -1004,10 +1112,10 @@ mod order_tests {
             }
         }
         grid.levels[2][i].uv.hi[0] = 1.01;
-        assert!(grid.opaque_core(&eye, &window).is_none());
+        assert!(grid.opaque_core(&eye, &window, true).is_none());
         grid.levels[2][i].uv.hi = [0.51, 0.51];
         window.frame.position[0] = 0.99 * window.frame.size[0] / 2.;
-        assert!(grid.opaque_core(&eye, &window).is_none());
+        assert!(grid.opaque_core(&eye, &window, true).is_none());
     }
 
     #[test]

@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 #extension GL_GOOGLE_include_directive : require
+// A sampled window has no companion mesh. Ranked draws still query other
+// surfaces, including their real mesh intersections, when ordering the ray.
+#if defined(CHECK_RANK) || (!defined(TEXTURE_INPUT) && !defined(PROJECTION_DRAW))
 #define COMPANION_FRAGMENT
+#endif
 #include "scene_block.glsl"
+#ifdef COMPANION_FRAGMENT
 #include "companion.glsl"
+#endif
 #include "source_color.glsl"
 layout(push_constant) uniform Eye {
     vec4 rotation, origin, fov, panel_rotation;
@@ -64,8 +70,8 @@ bool clear_footprint(Shape s,vec2 uv,vec2 dx,vec2 dy) {
 }
 
 // Linear premultiplied colour and alpha for one physical subpixel's ray.
-vec2 glass_channel(int channel, Shape s, Hit hit, vec3 ray, float rim) {
-    float incidence = clamp(abs(dot(normalize(ray),hit.normal)),0.0,1.0);
+vec2 glass_channel(int channel, Shape s, vec3 normal, vec3 ray, float rim) {
+    float incidence = clamp(abs(dot(normalize(ray),normal)),0.0,1.0);
     float fresnel = pow(1.0-incidence, 5.0);
     vec4 glass = scene.glass * s.tint;
     float tint = mix(glass[channel], 1.0, rim*scene.optics.z*(0.35+0.65*fresnel));
@@ -127,18 +133,29 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     // The L1 norm bounds the footprint length. Inside this rectangle SDF
     // coverage is exactly one, independent of the rounded-corner radius.
     float footprint=max(dot(abs(dx_px),vec2(1.)),dot(abs(dy_px),vec2(1.)));
-    if (max(q.x,q.y) < -.5*max(footprint,1e-4))
+    bool rim_enabled = (int(s.material.y) & 1) != 0;
+    if (max(q.x,q.y) < -(rim_enabled ? 1.5 : .5)*max(footprint,1e-4))
         return texture_channel(c,s,int(s.material.y),uv,du,dv);
     float edge=min(max(q.x,q.y),0.)+length(max(q,0.))-s.pixels.z;
     if (edge>0.) return vec2(0.);
     float px=max(max(length(dx_px),length(dy_px)),1e-4);
-    return texture_channel(c,s,int(s.material.y),uv,du,dv)*clamp(.5-edge/px,0.,1.);
+    vec2 layer=texture_channel(c,s,int(s.material.y),uv,du,dv);
+    if (rim_enabled && layer.y<1. && edge > -1.5*px) {
+        float rim=1.-smoothstep(.5,1.5,-edge/px);
+        vec3 point=s.center_radius.xyz+(uv.x-.5)*s.right_width.w*s.right_width.xyz
+                                     +(uv.y-.5)*s.down_height.w*s.down_height.xyz;
+        vec3 normal=cross(s.down_height.xyz,s.right_width.xyz);
+        layer+=(1.-layer.y)*rim*glass_channel(c,s,normal,point-eye.origin.xyz,rim);
+    }
+    return layer*clamp(.5-edge/px,0.,1.);
 #else
     Hit h;
     if (!intersect_shape(s,eye.origin.xyz,ray,h) ||
         !in_rank(h.t,i,optical,ray)) return vec2(0.);
+#ifndef TEXTURE_INPUT
     if (s.effect.x>0.) return shade_companion(c,s,h,ray);
-    if (s.material.x == -2.) return glass_channel(c,s,h,ray,0.);
+#endif
+    if (s.material.x == -2.) return glass_channel(c,s,h.normal,ray,0.);
     vec2 du=uv_gradient(s,h,ray,dx), dv=uv_gradient(s,h,ray,dy);
     float px=max(max(length(du*s.pixels.xy),length(dv*s.pixels.xy)),1e-4);
     float coverage=clamp(0.5-h.edge/px,0.,1.);
@@ -146,7 +163,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     float rim=(flags&1)!=0 ? 1.-smoothstep(.5,1.5,-h.edge/px) : 0.;
 #ifdef TEXTURE_INPUT
     vec2 layer = texture_channel(c, s, flags, h.uv, du, dv);
-    if (rim>0. && layer.y<1.) layer+=(1.-layer.y)*rim*glass_channel(c,s,h,ray,rim);
+    if (rim>0. && layer.y<1.) layer+=(1.-layer.y)*rim*glass_channel(c,s,h.normal,ray,rim);
     if(s.effect.x<0.){
         float angle=6.2831853*dot(h.uv,vec2(.65,.35))-s.effect.y;
         float wave=.5+.5*cos(angle);
@@ -157,7 +174,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     }
     return layer*coverage;
 #else
-    return glass_channel(c,s,h,ray,rim)*coverage;
+    return glass_channel(c,s,h.normal,ray,rim)*coverage;
 #endif
 #endif
 #endif
