@@ -132,11 +132,17 @@ impl Drop for HistoryImage {
 // the focused window. A contiguous native strip spans the panel's whole width;
 // crop its rows and columns to the physical scissor instead. The two scan slots
 // own independent host-coherent index buffers and reuse matching crops.
+struct FocusFlight {
+    buffer: Buffer,
+    crops: Vec<[usize; 4]>,
+    ranges: Vec<(u32, u32)>,
+}
 struct FocusMesh {
+    gpu: Rc<Gpu>,
     base: u32,
     x: Vec<f32>,
     y: Vec<f32>,
-    slots: Vec<(Buffer, Option<[usize; 4]>, u32)>,
+    slots: Vec<FocusFlight>,
 }
 impl FocusMesh {
     fn new(gpu: &Rc<Gpu>, vertices: &[[f32; 8]], grid: [i32; 3]) -> Result<Self> {
@@ -146,25 +152,26 @@ impl FocusMesh {
         let n = (2 * cols + 2) * (rows - 1);
         let slots = (0..2)
             .map(|_| {
-                Ok((
-                    Buffer::host(
+                Ok(FocusFlight {
+                    buffer: Buffer::host(
                         gpu.clone(),
                         (4 * n) as u64,
                         vk::BufferUsageFlags::INDEX_BUFFER,
                     )?,
-                    None,
-                    0,
-                ))
+                    crops: Vec::new(),
+                    ranges: Vec::new(),
+                })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            gpu: gpu.clone(),
             base: base as u32,
             x,
             y,
             slots,
         })
     }
-    fn indices(&mut self, index: usize, eye: &Eye, clip: vk::Rect2D) -> Result<(vk::Buffer, u32)> {
+    fn crop(&self, eye: &Eye, clip: vk::Rect2D) -> [usize; 4] {
         let view = eye.viewport;
         let edges = |offset: i32, extent: u32, origin: i32, size: u32| {
             [
@@ -195,24 +202,50 @@ impl FocusMesh {
         };
         let [left, right] = crop(&self.x, a, b);
         let [top, bottom] = crop(&self.y, c, d);
-        let key = [left, right, top, bottom];
-        let (buffer, cached, count) = &mut self.slots[index];
-        if *cached != Some(key) {
+        [left, right, top, bottom]
+    }
+    fn indices(
+        &mut self,
+        index: usize,
+        eye: &Eye,
+        plan: &[(usize, vk::Rect2D)],
+    ) -> Result<(vk::Buffer, &[(u32, u32)])> {
+        let crops: Vec<_> = plan.iter().map(|(_, clip)| self.crop(eye, *clip)).collect();
+        let flight = &mut self.slots[index];
+        if crops != flight.crops {
             let cols = self.x.len() as u32;
-            let mut strip = Vec::with_capacity((bottom - top) * (2 * (right - left + 1) + 2));
-            for row in top..bottom {
-                let start = self.base + row as u32 * cols;
-                strip.push(start + left as u32);
-                for col in left..=right {
-                    strip.extend([start + col as u32, start + cols + col as u32]);
+            let length: usize = crops
+                .iter()
+                .map(|&[l, r, t, b]| (b - t) * (2 * (r - l + 1) + 2))
+                .sum();
+            let mut strip = Vec::with_capacity(length);
+            flight.ranges.clear();
+            for &[left, right, top, bottom] in &crops {
+                let first = u32::try_from(strip.len())?;
+                for row in top..bottom {
+                    let start = self.base + row as u32 * cols;
+                    strip.push(start + left as u32);
+                    for col in left..=right {
+                        strip.extend([start + col as u32, start + cols + col as u32]);
+                    }
+                    strip.push(start + cols + right as u32);
                 }
-                strip.push(start + cols + right as u32);
+                flight
+                    .ranges
+                    .push((first, u32::try_from(strip.len())? - first));
             }
-            buffer.write(unsafe { bytes(&strip) })?;
-            *count = u32::try_from(strip.len())?;
-            *cached = Some(key);
+            let bytes = unsafe { bytes(&strip) };
+            if bytes.len() as u64 > flight.buffer.size {
+                flight.buffer = Buffer::host(
+                    self.gpu.clone(),
+                    bytes.len() as u64,
+                    vk::BufferUsageFlags::INDEX_BUFFER,
+                )?;
+            }
+            flight.buffer.write(bytes)?;
+            flight.crops = crops;
         }
-        Ok((buffer.handle, *count))
+        Ok((flight.buffer.handle, &flight.ranges))
     }
 }
 pub(crate) struct Atw {
@@ -804,15 +837,12 @@ impl DirectRenderer {
                     stats.scan.optical_draws += 1;
                     stats.scan.submitted_indices += u64::from(count);
                 };
+                draw(21, rect, first, count);
                 let Some((clip, _, _)) =
                     focus.and_then(|s| self.grids[i].surface_mesh(eye, s.frame))
                 else {
-                    draw(21, rect, first, count);
                     continue;
                 };
-                for outside in crate::outside_window(rect, clip, false) {
-                    draw(21, outside, first, count);
-                }
                 let eroded = |old: vk::Rect2D| {
                     let [l, r, t, b] = eye.fov;
                     let xx = l.abs().max(r.abs());
@@ -845,24 +875,22 @@ impl DirectRenderer {
                 if let Some(hidden) = hidden {
                     stats.hidden_pixels[i] =
                         u64::from(hidden.extent.width) * u64::from(hidden.extent.height);
-                    draw(21, hidden, first, count);
                 }
                 let fast = source.clear[i].uncovered.and_then(eroded).and_then(|safe| {
                     let current = self.grids[i].solid_scissor(eye, focus?, clip)?;
                     crate::intersect_scissor(current, safe)
                 });
-                let (buffer, len) = atw.focus_mesh[i].indices(flight, eye, clip)?;
-                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                let mut plan = Vec::with_capacity(9);
                 let mut focus_region = |region: vk::Rect2D| {
                     if let Some(core) = fast.and_then(|r| crate::intersect_scissor(region, r)) {
                         stats.focus_pixels[i] +=
                             u64::from(core.extent.width) * u64::from(core.extent.height);
                         for edge in crate::outside_window(region, core, false) {
-                            draw(23, edge, 0, len);
+                            plan.push((23, edge));
                         }
-                        draw(24, core, 0, len);
+                        plan.push((24, core));
                     } else {
-                        draw(23, region, 0, len);
+                        plan.push((23, region));
                     }
                 };
                 if let Some(hidden) = hidden {
@@ -871,6 +899,11 @@ impl DirectRenderer {
                     }
                 } else {
                     focus_region(clip);
+                }
+                let (buffer, ranges) = atw.focus_mesh[i].indices(flight, eye, &plan)?;
+                d.cmd_bind_index_buffer(cmd, buffer, 0, vk::IndexType::UINT32);
+                for ((pipe, rectangle), &(first, count)) in plan.into_iter().zip(ranges) {
+                    draw(pipe, rectangle, first, count);
                 }
             }
         }
