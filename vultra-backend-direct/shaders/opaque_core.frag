@@ -11,9 +11,28 @@ layout(set=0,binding=1) uniform sampler2D source;
 layout(location=0) out vec4 colour;
 
 float sample_core(int c,vec3 plane) {
+#ifdef GENERIC_UV
+    // Preserve the generic flat hit's operation order and tangent-plane
+    // derivatives to keep anisotropic GTK glyph samples in the same texels.
+    Shape s=scene.shapes[eye.draw.x];
+    vec3 rel=eye.origin.xyz-s.center_radius.xyz;
+    vec3 right=s.right_width.xyz,down=s.down_height.xyz;
+    vec3 normal=cross(down,right);
+    float denom=dot(plane,normal);
+    float t=-dot(rel,normal)/denom;
+    vec2 uv=vec2((dot(rel,right)+t*dot(plane,right))/s.right_width.w,
+                 dot(rel+t*plane,down)/s.down_height.w)+0.5;
+    vec3 dx=dFdx(plane),dy=dFdy(plane);
+    vec3 hx=t*dx+plane*(-t*dot(normal,dx)/denom);
+    vec3 hy=t*dy+plane*(-t*dot(normal,dy)/denom);
+    vec2 du=vec2(dot(hx,right)/s.right_width.w,dot(hx,down)/s.down_height.w);
+    vec2 dv=vec2(dot(hy,right)/s.right_width.w,dot(hy,down)/s.down_height.w);
+    float value=textureGrad(source,uv,du,dv)[c];
+#else
     vec2 uv=plane.xy/plane.z;
     vec3 dx=dFdx(plane),dy=dFdy(plane);
     float value=textureGrad(source,uv,(dx.xy-uv*dx.z)/plane.z,(dy.xy-uv*dy.z)/plane.z)[c];
+#endif
     return premult_channel(value,1.,int(scene.shapes[eye.draw.x].material.y));
 }
 void main() {

@@ -1,3 +1,10 @@
+xr-shell (0.3.28+lumen6) unstable; urgency=medium
+
+  * Replace destination reads and edge shading inside certified
+    fully opaque planar window interiors.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 02 Dec 2026 15:28:03 +0800
+
 xr-shell (0.3.28+lumen5) unstable; urgency=medium
 
   * Bin companion facets per eye and retain ordered GTK occlusion for

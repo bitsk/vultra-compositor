@@ -637,9 +637,13 @@ fn export_gtk_optical_occlusion() {
                 covers.push((draws.len(), r));
             }
             draws.push(OpticalDraw {
-                pipeline: 22,
+                pipeline: if std::env::var_os("GTK_OPTICS_PLANAR").is_some() {
+                    10
+                } else {
+                    22
+                },
                 core: None,
-                set: vk::DescriptorSet::null(),
+                set: <vk::DescriptorSet as vk::Handle>::from_raw(i as u64 + 1),
                 offset: 0,
                 params: [i as i32, -1, 0, -1],
                 scissor,
@@ -653,12 +657,16 @@ fn export_gtk_optical_occlusion() {
             stats.surface_pixels[e] +=
                 u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
         }
+        let proofs = optical_opaque::proofs(&draws, &covers);
         optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), &mut stats);
+        if std::env::var_os("GTK_OPTICS_CORE").is_some() {
+            optical_opaque::specialize(&mut draws, &proofs, &eye, Some(&rows), &mut stats);
+        }
         assert!(stats.culled_scissor_pixels > 32768);
         for d in draws {
             commands.extend_from_slice(&[
                 e as u32,
-                d.params[0] as u32,
+                d.params[0] as u32 + if matches!(d.pipeline, 27 | 28) { 3 } else { 0 },
                 d.scissor.offset.x as u32,
                 d.scissor.offset.y as u32,
                 d.scissor.extent.width,

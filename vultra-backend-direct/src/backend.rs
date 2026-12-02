@@ -852,7 +852,7 @@ impl Backend {
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
             f.image_index,
             f.predicted_ns,
@@ -875,6 +875,7 @@ impl Backend {
             stats.planar_windows,
             stats.opaque_cores,
             stats.culled_scissor_pixels,
+            stats.opaque_colour_pixels,
             stats.optical_draws,
             stats.ordered_draws,
             stats.submitted_indices,

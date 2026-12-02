@@ -26,6 +26,8 @@ atw-focus-colour.spv atw_focus.frag
 atw-focus-only.spv atw.vert -DFOCUS_OVERLAY -DFOCUS_ONLY
 atw-focus-mesh.spv atw.vert -DFOCUS_OVERLAY
 opaque-core.spv opaque_core.frag
+flat-core.spv opaque_core.frag -DGENERIC_UV
+flat-core-mesh.spv mesh.vert -DOPAQUE_CORE -DLAYER_DRAW
 opaque-core-mesh.spv mesh.vert -DOPAQUE_CORE -DPLANAR_DRAW -DLAYER_DRAW
 glass.spv layer.frag -DPLAIN_GLASS
 body-only.spv companion.frag

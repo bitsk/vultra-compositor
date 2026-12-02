@@ -8,6 +8,7 @@ mod companion;
 mod native;
 mod optical_indices;
 mod optical_occlusion;
+mod optical_opaque;
 pub use backend::Backend;
 pub use native::{ControllerRay, Display};
 mod optical_tiles;
@@ -69,7 +70,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 27]; 2],
+    pipelines: [[vk::Pipeline; 29]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -102,7 +103,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 27]; 2],
+            pipelines: [[vk::Pipeline::null(); 29]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -286,6 +287,8 @@ impl Graphics {
             (4, layer, shader!("window.spv")),
             (22, layer, shader!("flat-window.spv")),
             (5, layer, shader!("rank-glass.spv")),
+            (27, shader!("flat-core-mesh.spv"), shader!("flat-core.spv")),
+            (28, shader!("opaque-core-mesh.spv"), shader!("opaque-core.spv")),
             (25, layer, shader!("body-only.spv")),
             (26, layer, shader!("body-halo.spv")),
             (6, layer, shader!("rank-window.spv")),
@@ -334,7 +337,7 @@ impl Graphics {
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if slot != 16 && slot != 21 && slot != 23 && slot !=24 {
+            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28) {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [
@@ -345,7 +348,7 @@ impl Graphics {
                 frag_stage,
             ];
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
-                if slot < 3 || (16..=21).contains(&slot) {
+                if slot < 3 || (16..=21).contains(&slot) || matches!(slot, 27 | 28) {
                     &background
                 } else {
                     &dual_source
@@ -356,7 +359,7 @@ impl Graphics {
                     continue;
                 }
                 let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(i == 0 && (slot < 15 || matches!(slot, 16 | 22 | 25 | 26)))
+                    .depth_test_enable(i == 0 && (slot < 15 || matches!(slot, 16 | 22 | 25..=28)))
                     .depth_write_enable(i == 0 && slot == 16)
                     .depth_compare_op(vk::CompareOp::LESS);
                 let info = vk::GraphicsPipelineCreateInfo::default()
@@ -1113,7 +1116,9 @@ impl DirectRenderer {
             }
             if !covers[eye_index].is_empty() {
                 let rows = self.panel_ranges.as_ref().map(|r| &r[eye_index]);
+                let proofs = optical_opaque::proofs(&draws, &covers[eye_index]);
                 optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows, &mut stats);
+                optical_opaque::specialize(&mut draws, &proofs, eye, rows, &mut stats);
             }
             let viewport = vk::Viewport {
                 x: area.offset.x as f32,
