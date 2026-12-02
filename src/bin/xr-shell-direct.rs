@@ -340,6 +340,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             } else {
                 backend.present(&scene)?;
             }
+            if let Some(dim) = backend.dim_environment { d.set_passthrough_dim(dim); }
             d.observe_cognitive_avatar(backend.last_companion());
             geometry.truncate(scene_len);
         }

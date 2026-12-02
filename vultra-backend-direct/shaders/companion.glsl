@@ -122,14 +122,14 @@ vec2 shade_volume(int channel,Shape shape,Hit hit,vec3 ray,bool halo) {
     vec3 aether=mix(scene.glass.rgb,scene.accent.rgb,.35)*.65+porcelain*.35;
     if(halo){
         float arc=1.-smoothstep(shape.effect.z,shape.effect.z+.02,hit.optical_material);
-        float alpha=mix(.13,.60,arc);
-        return vec2(mix(aether[channel],porcelain[channel],.49)*alpha,alpha);
+        float alpha=mix(.82,.95,arc);
+        return vec2(mix(vec3(.026,.071,.14)[channel],vec3(.91,.59,.19)[channel],arc)*alpha,alpha);
     }
     vec3 key=normalize(vec3(-.35,.76,.55));
     float light=max(dot(hit.normal,key),0.);
     float fresnel=pow(1.-clamp(dot(hit.normal,-normalize(ray)),0.,1.),3.);
     float glaze=mix(aether[channel],porcelain[channel],clamp(hit.optical_material,0.,1.));
-    float colour=glaze*(.49+.33*light)+porcelain[channel]*fresnel*.09;
+    float colour=glaze*(.34+.57*light)+porcelain[channel]*fresnel*.17;
     if(hit.optical_material<0.)
         colour=vec3(.040,.064,.083)[channel]+porcelain[channel]*pow(light,8.)*.13;
     return vec2(colour*shape.effect.w,shape.effect.w);

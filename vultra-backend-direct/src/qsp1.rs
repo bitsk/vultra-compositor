@@ -36,6 +36,7 @@ pub(crate) struct CameraEye {
 
 #[derive(Clone,Copy)]
 pub(crate) struct StereoCamera {
+    pub dim: bool,
     pub texture: Texture,
     pub eyes: [CameraEye; 2],
     pub received_ns: [u64; 2],
@@ -68,6 +69,7 @@ pub(crate) struct Camera {
     handle: std::ptr::NonNull<c_void>,
     visible: Visible,
     requested: Requested,
+    dim: unsafe extern "C" fn(*const c_void) -> bool,
     prepare: Prepare,
     destroy: Destroy,
     history: crate::native::History,
@@ -100,6 +102,7 @@ impl Camera {
                 handle,
                 visible,
                 requested,
+                dim: *lib.get(b"xros_qsp1_dim\0")?,
                 prepare,
                 destroy,
                 history,
@@ -144,6 +147,7 @@ impl Camera {
             };
         }
         Ok(Some(StereoCamera {
+            dim: unsafe { (self.dim)(self.handle.as_ptr()) },
             texture: Texture {
                 view: vk::ImageView::from_raw(frame.view),
                 sampler: vk::Sampler::from_raw(frame.sampler),

@@ -14,6 +14,7 @@ use vultra_backend_direct::{AetherUniformBlock, ControllerRay};
 use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
 
 struct Feedback {
+    dim_environment: Option<bool>,
     head: Option<([f32; 3], [f32; 4])>,
     rays: [Option<ControllerRay>; 2],
     avatar: Option<xr_agent_avatar::Presentation>,
@@ -114,6 +115,7 @@ fn produce(
         for (id, result) in fb.imports {
             d.dmabuf_import_result(&id, result)?;
         }
+        if let Some(dim) = fb.dim_environment { d.set_passthrough_dim(dim); }
         d.observe_cognitive_avatar(fb.avatar);
         d.tick()?;
         let mut moved = d.animate(dt);
@@ -240,6 +242,7 @@ pub(super) fn run(
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
         let tick = |backend: &Backend, imports| Feedback {
+            dim_environment: backend.dim_environment,
             head: backend.last_head,
             avatar: backend.last_companion(),
             imports,

@@ -97,7 +97,8 @@ impl Meshes {
             orientation: eye.rotation,
             fov: eye.fov.map(f32::atan),
         });
-        let pose = xr_agent_avatar::present(view, eyes)?;
+        let obstacles = surfaces.iter().filter(|surface| surface.frame.size[0] >= 0.25 && surface.frame.size[1] >= 0.10).map(|s| s.frame);
+        let pose = xr_agent_avatar::present_avoiding(view, eyes, obstacles)?;
         surfaces.push(self.surface(pose, pose.model, pose.radius_m, None));
         if let Some(progress) = pose.halo_progress {
             surfaces.push(self.surface(pose, Model::Halo, pose.radius_m * 1.28, Some(progress)));

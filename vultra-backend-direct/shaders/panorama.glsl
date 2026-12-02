@@ -9,7 +9,9 @@ float camera_colour(int channel,vec3 projected) {
     if (projected.z<=0. || any(lessThan(projected.xy,vec2(.5))) ||
         any(greaterThanEqual(projected.xy,size-.5))) return 0.;
     vec2 uv=(projected.xy+vec2(scene.camera_extent_eye.z*size.x,0.))/vec2(2.*size.x,size.y);
-    return textureLod(background_source,uv,0.)[channel]*scene.camera_gains[channel];
+    // RAW10 decode and white balance are linear. The swapchain performs sRGB encoding.
+    float x = clamp(textureLod(background_source,uv,0.)[channel]*scene.camera_gains[channel],0.,1.);
+    return 2.5*x/(1.+1.5*x);
 }
 #endif
 #ifdef HAS_PANORAMA

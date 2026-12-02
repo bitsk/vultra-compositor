@@ -74,6 +74,7 @@ pub struct Backend {
     previous: AetherUniformBlock,
     next: AetherUniformBlock,
     changed: Instant,
+    pub dim_environment: Option<bool>,
     pub last_head: Option<([f32; 3], [f32; 4])>,
     still_glass: BTreeMap<String, (Frame, Instant)>,
     pub frames: u64,
@@ -196,6 +197,7 @@ impl Backend {
             previous: initial,
             next: initial,
             changed: Instant::now(),
+            dim_environment: None,
             last_head: None,
             still_glass: BTreeMap::new(),
             frames: 0,
@@ -562,6 +564,7 @@ impl Backend {
         // can be later, especially if the application missed a display period.
         let target_ns = u64::try_from(f.predicted_ns.max(latch_ns))?;
         let camera = camera.filter(|pair| poses.is_some() && pair.fresh_at(target_ns));
+        self.dim_environment = camera.map(|pair| pair.dim);
         if camera_selected {
             if let Some(pair) = &camera {
                 eprintln!(

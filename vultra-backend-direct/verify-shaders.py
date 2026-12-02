@@ -7,8 +7,32 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
+
+def fragment_blend(data):
+    words = struct.unpack(f"<{len(data)//4}I", data)
+    outputs, decorations = set(), {}
+    offset = 5
+    while offset < len(words):
+        length, opcode = divmod(words[offset], 65536)
+        if length < 1 or offset + length > len(words):
+            raise ValueError("malformed SPIR-V instruction")
+        operands = words[offset+1:offset+length]
+        if opcode == 59 and operands[2] == 3:  # OpVariable Output
+            outputs.add(operands[1])
+        if opcode == 71 and operands[1] in (30, 32):  # Location, Index
+            decorations.setdefault(operands[0], {})[operands[1]] = operands[2]
+        offset += length
+    colours = sorted((d[30], d.get(32, 0)) for var, d in decorations.items()
+                     if var in outputs and 30 in d)
+    if colours == [(0, 0)]:
+        return "overwrite"
+    if colours == [(0, 0), (0, 1)]:
+        return "dual_source"
+    raise ValueError(f"unsupported fragment outputs {colours}")
+
 
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -53,6 +77,11 @@ with tempfile.TemporaryDirectory(prefix="vultra-direct-spv-") as directory:
             parser.exit(1, f"Direct ELF lacks the exact compiled module {program}\n")
         modules[program] = {"sha256": hashlib.sha256(data).hexdigest(),
                             "bytes": len(data), "elf_offset": offset}
+        if source.endswith(".frag"):
+            blend = fragment_blend(data)
+            if source in ("atw.frag", "atw_focus.frag") and blend != "overwrite":
+                parser.exit(1, f"focus/history scan must overwrite: {program}\n")
+            modules[program]["blend"] = blend
 report = {"elf_sha256": hashlib.sha256(elf).hexdigest(), "input_sha256": key,
           "glslang_sha256": compiler_hash.hexdigest(), "modules": modules}
 if args.report:

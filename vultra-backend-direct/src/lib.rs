@@ -265,75 +265,80 @@ impl Graphics {
                 shaders.module(include_bytes!(concat!(env!("OUT_DIR"), "/", $file)))?
             };
         }
+        macro_rules! fragment {
+            ($file:literal) => {
+                (shader!($file), include!(concat!(env!("OUT_DIR"), "/", $file, ".dual")))
+            };
+        }
         let layer = shader!("layer-mesh.spv");
         let mut variants = vec![
-            (0, vert, shader!("sky.spv")),
+            (0, vert, fragment!("sky.spv")),
             (
                 16,
                 shader!("opaque-core-mesh.spv"),
-                shader!("opaque-core.spv"),
+                fragment!("opaque-core.spv"),
             ),
             (
                 17,
                 shader!("sky-mesh-backdrop.spv"),
-                shader!("sky-window-backdrop.spv"),
+                fragment!("sky-window-backdrop.spv"),
             ),
             (
                 18,
                 shader!("panorama-mesh-backdrop.spv"),
-                shader!("panorama-window-backdrop.spv"),
+                fragment!("panorama-window-backdrop.spv"),
             ),
-            (1, shader!("panorama-mesh.spv"), shader!("panorama-sky.spv")),
-            (3, layer, shader!("glass.spv")),
-            (4, layer, shader!("window.spv")),
-            (22, layer, shader!("flat-window.spv")),
-            (5, layer, shader!("rank-glass.spv")),
-            (27, shader!("flat-core-mesh.spv"), shader!("flat-core.spv")),
-            (28, shader!("opaque-core-mesh.spv"), shader!("opaque-core.spv")),
-            (25, layer, shader!("body-only.spv")),
-            (26, layer, shader!("body-halo.spv")),
-            (6, layer, shader!("rank-window.spv")),
-            (10, shader!("planar-mesh.spv"), shader!("planar-window.spv")),
+            (1, shader!("panorama-mesh.spv"), fragment!("panorama-sky.spv")),
+            (3, layer, fragment!("glass.spv")),
+            (4, layer, fragment!("window.spv")),
+            (22, layer, fragment!("flat-window.spv")),
+            (5, layer, fragment!("rank-glass.spv")),
+            (27, shader!("flat-core-mesh.spv"), fragment!("flat-core.spv")),
+            (28, shader!("opaque-core-mesh.spv"), fragment!("opaque-core.spv")),
+            (25, layer, fragment!("body-only.spv")),
+            (26, layer, fragment!("body-halo.spv")),
+            (6, layer, fragment!("rank-window.spv")),
+            (10, shader!("planar-mesh.spv"), fragment!("planar-window.spv")),
         ];
         if camera {
             variants.push((
                 19,
                 shader!("camera-mesh-backdrop.spv"),
-                shader!("camera-window-backdrop.spv"),
+                fragment!("camera-window-backdrop.spv"),
             ));
-            variants.push((2, shader!("camera-mesh.spv"), shader!("camera-sky.spv")));
+            variants.push((2, shader!("camera-mesh.spv"), fragment!("camera-sky.spv")));
         }
         if openxr {
             variants.extend([
                 (
                     20,
                     shader!("sky-mesh-backdrop.spv"),
-                    shader!("projection-with-sky.spv"),
+                    fragment!("projection-with-sky.spv"),
                 ),
-                (15, shader!("planar-mesh.spv"), shader!("fused-planar.spv")),
-                (7, layer, shader!("depth-glass.spv")),
-                (8, layer, shader!("depth-window.spv")),
-                (9, shader!("projection-mesh.spv"), shader!("projection.spv")),
-                (11, layer, shader!("band-glass.spv")),
-                (12, layer, shader!("band-window.spv")),
+                (15, shader!("planar-mesh.spv"), fragment!("fused-planar.spv")),
+                (7, layer, fragment!("depth-glass.spv")),
+                (8, layer, fragment!("depth-window.spv")),
+                (9, shader!("projection-mesh.spv"), fragment!("projection.spv")),
+                (11, layer, fragment!("band-glass.spv")),
+                (12, layer, fragment!("band-window.spv")),
                 (
                     13,
                     shader!("projection-mesh.spv"),
-                    shader!("rank-projection.spv"),
+                    fragment!("rank-projection.spv"),
                 ),
                 (
                     14,
                     shader!("planar-band-mesh.spv"),
-                    shader!("planar-band.spv"),
+                    fragment!("planar-band.spv"),
                 ),
             ]);
         }
         if atw {
-            variants.push((21, shader!("atw-mesh.spv"), shader!("atw-background.spv")));
-            variants.push((23, shader!("atw-focus-mesh.spv"), shader!("atw-colour.spv")));
-            variants.push((24, shader!("atw-focus-only.spv"), shader!("atw-focus-colour.spv")));
+            variants.push((21, shader!("atw-mesh.spv"), fragment!("atw-background.spv")));
+            variants.push((23, shader!("atw-focus-mesh.spv"), fragment!("atw-colour.spv")));
+            variants.push((24, shader!("atw-focus-only.spv"), fragment!("atw-focus-colour.spv")));
         }
-        for (slot, vert, fragment) in variants {
+        for (slot, vert, (fragment, writes_opacity)) in variants {
             let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
@@ -349,11 +354,7 @@ impl Graphics {
                 frag_stage,
             ];
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
-                if slot < 3 || (16..=21).contains(&slot) || matches!(slot, 27 | 28) {
-                    &background
-                } else {
-                    &dual_source
-                },
+                if writes_opacity { &dual_source } else { &background },
             );
             for (i, &pass) in render_passes.iter().enumerate() {
                 if pass == vk::RenderPass::null() || (i == 1 && slot == 16) {
