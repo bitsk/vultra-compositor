@@ -755,19 +755,27 @@ impl Backend {
             });
             reuse_fallback = reuse.is_none() && mature.is_some()
                 && (self.job.is_some() || waiting_for_scene || produce);
-            // A moving desktop still gets a new native scene at every scan.
-            // Keep the previous *completed* clean history for a bounded two
-            // additional intervals when its layers and reprojection are safe.
-            // Avoid a full sensor-panel transfer on those native scans.
-            let recent_history = mature.is_some_and(|(old, _)| {
+            // A queued clean history can suppress a duplicate transfer, but
+            // only a retired image returned by mature() can supply a warp.
+            let same_history = |old: &crate::atw::Source| {
                 settled && old.settled && old.revision == self.revision
                     && old.focus_key == focus_key && old.focus == focus.map(|s| s.frame)
                     && old.presentation.map(|p| (p.model, p.halo_progress))
                         == companion.map(|p| (p.model, p.halo_progress))
+            };
+            let recent_history = self.atw.as_ref().and_then(Atw::latest_submitted_source)
+                .is_some_and(|old| same_history(&old)
                     && f.predicted_ns.saturating_sub(old.predicted) < 3 * physical
-                    && old.near(&poses, 4.5, 0.012)
+                    && old.near(&poses, 4.5, 0.012));
+            // A probe coming out of sustained warp should measure the actual
+            // native draw. Its existing retired source remains usable if the
+            // probe is slow. The next native draw can refresh that history.
+            let probing_with_history = refresh_estimate && mature.is_some_and(|(old, _)| {
+                same_history(&old) && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
+                    && crate::atw::within_turn(&old.poses, &poses)
             });
-            copy_native_history = self.atw.is_some() && reuse.is_none() && !recent_history;
+            copy_native_history = self.atw.is_some() && reuse.is_none()
+                && !recent_history && !probing_with_history;
             let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer

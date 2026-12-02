@@ -524,6 +524,11 @@ impl Atw {
             .filter_map(|i| Some((i.source?, i.view)))
             .max_by_key(|(s, _)| s.frame)
     }
+    /// Used only to avoid scheduling a duplicate transfer. Sampling a history
+    /// image still requires its display fence to have retired in mature().
+    pub fn latest_submitted_source(&self) -> Option<Source> {
+        self.images.iter().filter_map(|image| image.source).max_by_key(|source| source.frame)
+    }
     pub fn reserve(&mut self, scanning: i64) {
         // Never overwrite the only mature image currently being scanned.
         if self.images[self.next]
