@@ -11,6 +11,9 @@
 #include "companion.glsl"
 #endif
 #include "source_color.glsl"
+#ifdef CONSTANT_COLOUR
+#include "constant_colour.glsl"
+#endif
 layout(push_constant) uniform Eye {
     vec4 rotation, origin, fov, panel_rotation;
     ivec4 draw; // surface index, depth rank, reserved
@@ -270,9 +273,17 @@ void main() {
     vec2 g=component(1,green_ray,green_uv,dFdx(green_ray),dFdy(green_ray),green_depth_ray);
     vec2 b=component(2,blue_ray,red_blue_uv.zw,dFdx(blue_ray),dFdy(blue_ray),blue_depth_ray);
 #else
-    vec2 r=component(0,red_ray,red_blue_uv.xy,dFdx(red_ray),dFdy(red_ray),vec4(0.));
-    vec2 g=component(1,green_ray,green_uv,dFdx(green_ray),dFdy(green_ray),vec4(0.));
-    vec2 b=component(2,blue_ray,red_blue_uv.zw,dFdx(blue_ray),dFdy(blue_ray),vec4(0.));
+    vec3 rx=dFdx(red_ray), ry=dFdy(red_ray), gx=dFdx(green_ray), gy=dFdy(green_ray), bx=dFdx(blue_ray), by=dFdy(blue_ray);
+#ifdef CONSTANT_COLOUR
+    if (known_constant(eye.draw.x)) {
+        opacity=vec4(1.);
+        colour=vec4(scene.constant_rgb[eye.draw.x].rgb,float(eye.draw.w!=0));
+        return;
+    }
+#endif
+    vec2 r=component(0,red_ray,red_blue_uv.xy,rx,ry,vec4(0.));
+    vec2 g=component(1,green_ray,green_uv,gx,gy,vec4(0.));
+    vec2 b=component(2,blue_ray,red_blue_uv.zw,bx,by,vec4(0.));
 #endif
 #ifdef WINDOW_BACKDROP
 #if !defined(HAS_CAMERA) && !defined(HAS_PANORAMA)

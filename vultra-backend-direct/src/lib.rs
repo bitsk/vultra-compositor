@@ -854,6 +854,11 @@ impl DirectRenderer {
                         &mut scene, eye, &region.surfaces, &region.bounds,
                     );
                 }
+                if self.scene_optimizations && !self.graphics.atw && p == 0 && ordered && !backdrop {
+                    for (i, surface) in region.surfaces.iter().enumerate() {
+                        stats.constant_field_pixels += grid.certify_colour(&mut scene, i, eye, surface);
+                    }
+                }
                 if backdrop && let Some(c) = camera {
                     scene.camera = c.eyes[eye_index];
                 }

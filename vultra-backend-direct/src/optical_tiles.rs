@@ -815,15 +815,24 @@ impl OpticalGrid {
         let world_step = max_travel * step * (1. + max_ray / min_cos);
         let tex_step = world_step / f.size[0].min(f.size[1]);
         let sdf_step = world_step * (f.logical[0] / f.size[0]).max(f.logical[1] / f.size[1]);
-        let margin = surface.corner_radius_px.max(0.)
-            + 1.
+        // Offset of the rounded-rectangle signed distance. Its sublevel set
+        // is convex, so all four corners enclose every projected sample.
+        let margin = 1.
             + if optimized {
                 2. * sdf_step
             } else {
                 span[0].hypot(span[1])
             };
-        if !(0..2).all(|j| extent.lo[j] > margin && extent.hi[j] < f.logical[j] - margin) {
-            return false;
+        let radius = surface.corner_radius_px.max(0.);
+        for x in [extent.lo[0], extent.hi[0]] {
+            for y in [extent.lo[1], extent.hi[1]] {
+                let qx = radius - x.min(f.logical[0] - x);
+                let qy = radius - y.min(f.logical[1] - y);
+                let signed = qx.max(qy).min(0.) + qx.max(0.).hypot(qy.max(0.)) - radius;
+                if signed >= -margin {
+                    return false;
+                }
+            }
         }
         if surface.coverage.fully_solid() {
             return true;
@@ -837,6 +846,44 @@ impl OpticalGrid {
         ])
     }
 
+    pub(crate) fn certify_colour(
+        &self,
+        scene: &mut crate::scene::Scene,
+        i: usize,
+        eye: &Eye,
+        s: &Surface,
+    ) -> u64 {
+        let certs = s.coverage.constant_rects;
+        if s.texture.is_none()
+            || s.frame.curve != 0.
+            || !matches!(s.effect, crate::SurfaceEffect::None)
+            || !certs.iter().any(|r| r[2] > r[0] && r[3] > r[1])
+        {
+            return 0;
+        }
+        let Some((bounds, _, _)) = self.surface_mesh(eye, s.frame) else {
+            return 0;
+        };
+        let areas = certs.map(|r| {
+            if r[0] >= r[2] || r[1] >= r[3] {
+                return None;
+            }
+            let mut covered = *s;
+            covered.coverage = hyperspace_scene::coverage::AlphaCoverage {
+                opaque_interior: r,
+                texel_uv: s.coverage.texel_uv,
+                ..Default::default()
+            };
+            self.solid_scissor(eye, &covered, bounds)
+        });
+        scene.set_constant_colour(i, s, areas);
+        areas
+            .iter()
+            .flatten()
+            .map(|r| u64::from(r.extent.width) * u64::from(r.extent.height))
+            .sum()
+    }
+
     /// Largest rectangular union of opaque physical cells in this draw's scissor.
     /// All three actual optical rays, including their filter footprint, must pass.
     pub(crate) fn solid_scissor(
@@ -845,7 +892,7 @@ impl OpticalGrid {
         surface: &Surface,
         draw: vk::Rect2D,
     ) -> Option<vk::Rect2D> {
-        const LEVEL: usize = 5;
+        const LEVEL: usize = CELLS.ilog2() as usize;
         const SIDE: usize = 1 << LEVEL;
         if !surface.coverage.has_solid()
             || surface.frame.curve != 0.

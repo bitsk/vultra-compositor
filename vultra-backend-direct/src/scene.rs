@@ -166,6 +166,8 @@ pub(crate) struct Scene {
     pub(crate) camera: crate::qsp1::CameraEye,
     pub(crate) face_grid_owner: [i32; 4],
     pub(crate) face_cells: [[u32; 4]; 16],
+    colour_rects: [[[f32; 4]; 2]; MAX_SURFACES],
+    constant_rgb: [[f32; 4]; MAX_SURFACES],
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +180,7 @@ pub struct VisibilityStats {
     pub opaque_cores: usize,
     pub culled_scissor_pixels: u64,
     pub opaque_colour_pixels: u64,
+    pub constant_field_pixels: u64,
     pub visible: usize,
     pub overwrites_panel: bool,
     pub optical_draws: usize,
@@ -189,6 +192,46 @@ pub struct VisibilityStats {
 }
 
 impl Scene {
+    pub(crate) fn set_constant_colour(
+        &mut self,
+        i: usize,
+        s: &Surface,
+        rects: [Option<vk::Rect2D>; 2],
+    ) {
+        if rects.iter().all(Option::is_none) {
+            return;
+        }
+        self.shapes[i].effect[3] = 1.;
+        for (out, r) in self.colour_rects[i].iter_mut().zip(rects) {
+            if let Some(r) = r {
+                let x = r.offset.x;
+                let y = r.offset.y;
+                *out = [
+                    x as f32,
+                    y as f32,
+                    (x + r.extent.width as i32) as f32,
+                    (y + r.extent.height as i32) as f32,
+                ];
+            }
+        }
+        for c in 0..3 {
+            let v = f32::from(s.coverage.constant_rgb[c]) / 255.;
+            let linear = if s.coverage.encoding
+                == hyperspace_scene::coverage::SampleEncoding::SrgbPremultiplied
+            {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            } else {
+                v
+            };
+            self.constant_rgb[i][c] = linear * s.tint[c];
+        }
+        self.constant_rgb[i][3] = 1.;
+    }
+
     pub(crate) fn set_projections(
         &mut self,
         values: [ProjectedEye; MAX_PROJECTIONS],
@@ -236,6 +279,8 @@ impl Scene {
             camera: Default::default(),
             face_grid_owner: [-1; 4],
             face_cells: [[0; 4]; 16],
+            colour_rects: Default::default(),
+            constant_rgb: Default::default(),
         };
         let mut sources = Vec::with_capacity(surfaces.len());
         for (i, s) in surfaces.iter().enumerate() {

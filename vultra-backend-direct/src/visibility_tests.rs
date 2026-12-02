@@ -576,11 +576,14 @@ fn export_gtk_optical_occlusion() {
             sampler: vk::Sampler::null(),
         });
         let bytes = 420 * 300 * 4;
-        surface.coverage.update(
-            [420, 300],
-            &texels[i * bytes..(i + 1) * bytes],
-            &[[0, 0, 420, 300]],
-        );
+        let mut bgra = texels[i * bytes..(i + 1) * bytes].to_vec();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        surface.coverage.encoding = hyperspace_scene::coverage::SampleEncoding::SrgbPremultiplied;
+        surface
+            .coverage
+            .update([420, 300], &bgra, &[[0, 0, 420, 300]]);
         surface
     });
     let mut commands = Vec::new();
@@ -604,6 +607,29 @@ fn export_gtk_optical_occlusion() {
                 height: 1832,
             },
         };
+        if std::env::var_os("GTK_OPTICS_CONSTANT").is_some() {
+            let (mut packed_scene, _) = Scene::pack(
+                &shapes,
+                [[0., 0., 1., 1.]; MAX_SURFACES],
+                &AetherPreset::Qingkong.uniform(),
+                None,
+            )
+            .unwrap();
+            let certified: u64 = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| grid.certify_colour(&mut packed_scene, i, &eye, s))
+                .sum();
+            assert!(
+                certified > 0,
+                "no physical sample exercised the constant colour shader"
+            );
+            eprintln!("eye={e} certified_constant_pixels={certified}");
+            fs::write(dir.join(format!("constant{e}.block")), unsafe {
+                crate::bytes(std::slice::from_ref(&packed_scene))
+            })
+            .unwrap();
+        }
         let start = e * half as usize;
         let rows = optical_indices::pack_panel_strip(
             &vertices,
