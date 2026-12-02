@@ -91,6 +91,7 @@ fn produce(
     requests: Receiver<Feedback>,
     input: Receiver<Vec<(u64, physical_select::Samples)>>,
     replies: SyncSender<Snapshot>,
+    pulses: SyncSender<physical_select::Pulse>,
 ) -> Result<()> {
     let mut d = desktop(o, feedback, supported)?;
     let mut host = window.map(HostInput::attach).transpose()?;
@@ -126,7 +127,7 @@ fn produce(
             // press/release edges and drag motion on the desktop owner.
             d.tick()?;
             for (at, samples) in batch {
-                physical.poll_samples(&mut d, at, samples)?;
+                physical.poll_samples(&mut d, at, samples, |p| { let _ = pulses.try_send(p); })?;
                 rays = samples;
             }
         } else if fb.is_none() {
@@ -260,13 +261,14 @@ pub(super) fn run(
     let window = o.xcb.then(|| display.xcb_window()).transpose()?;
     let (requests, reader) = mpsc::sync_channel(1);
     let (input, batches) = mpsc::sync_channel(1);
+    let (pulses, pulse_reader) = mpsc::sync_channel(8);
     let (writer, replies) = mpsc::sync_channel(1);
     std::thread::scope(|scope| -> Result<()> {
         let worker = std::thread::Builder::new()
             .name("XR scene producer".into())
             .spawn_scoped(scope, || {
                 produce(
-                    &o, feedback, &supported, window, initial, fov, reader, batches, writer,
+                    &o, feedback, &supported, window, initial, fov, reader, batches, writer, pulses,
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
@@ -305,6 +307,10 @@ pub(super) fn run(
                     backend.streams.update_dmabuf(id, frame)?;
                 }
                 if o.replay.is_none() && !o.xcb {
+                    for (hand, amp, ms) in pulse_reader.try_iter() {
+                        let submitted = display.haptic(hand, amp, ms);
+                        eprintln!("DIRECT_HAPTIC hand={hand} duration_ms={ms} submitted={submitted}");
+                    }
                     let at = vultra_compositor::timeline::now() as u64;
                     if inputs.len() >= 16 {
                         // A stalled WM must rearm on neutral before accepting another press.

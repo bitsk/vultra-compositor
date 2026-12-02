@@ -8,8 +8,33 @@ use vultra_backend_direct::{ControllerRay, Display};
 struct Hand {
     expires_ns: u64,
     buttons: ButtonGate,
-    back_released: bool,
+    menu: MenuButton,
+    last_hover: Option<(u64, String)>,
+    modal: bool,
 }
+
+// Preserve short Back and ignore a button already held at attach/reconnect.
+#[derive(Default)]
+struct MenuButton {
+    armed: bool,
+    down_since: Option<u64>,
+}
+impl MenuButton {
+    fn sample(&mut self, down: bool, now: u64) -> Option<bool> {
+        if !down {
+            self.armed = true;
+            return self.down_since.take().map(|_| false);
+        }
+        if !self.armed { return None; }
+        let since = self.down_since.get_or_insert(now);
+        if now.saturating_sub(*since) < 500_000_000 { return None; }
+        self.down_since = None;
+        self.armed = false;
+        Some(true)
+    }
+}
+
+pub(super) type Pulse = (usize, f32, u32);
 
 pub(super) type Samples = [Option<ControllerRay>; 2];
 
@@ -33,7 +58,9 @@ impl Seat {
                 .then(|| display.controller_ray(i as u32))
                 .flatten()
         });
-        self.poll_samples(desktop, now, samples)
+        self.poll_samples(desktop, now, samples, |(hand, amplitude, ms)| {
+            display.haptic(hand, amplitude, ms);
+        })
     }
 
     pub(super) fn poll_samples(
@@ -41,6 +68,7 @@ impl Seat {
         desktop: &mut Desktop,
         at: u64,
         samples: Samples,
+        mut pulse: impl FnMut(Pulse),
     ) -> Result<()> {
         let dt = self
             .last_scan
@@ -61,7 +89,7 @@ impl Seat {
             eprintln!("DIRECT_PHYSICAL_SEAT available={available} observed={observed} fresh={} dispatch_us={}",
                 samples.iter().flatten().count(), now.saturating_sub(at) / 1000);
         }
-        let mut back = false;
+        let mut menu = None;
         for (i, sample) in samples.iter().enumerate() {
             let hand = &mut self.hands[i];
             if hand.expires_ns != 0
@@ -72,17 +100,22 @@ impl Seat {
             }
             if let Some(ray) = sample.filter(|r| r.controls_valid != 0) {
                 hand.expires_ns = ray.expires_ns;
-                back |= hand.back_released && ray.back != 0;
-                hand.back_released = ray.back == 0;
+                if let Some(long) = hand.menu.sample(ray.back != 0, at) {
+                    menu = Some((i, long));
+                }
             }
         }
-        if back {
+        if let Some((side, summon)) = menu {
             for (i, hand) in self.hands.iter_mut().enumerate() {
                 desktop.cancel_pointer(SOURCES[i], "controller back");
                 hand.buttons.cancel();
             }
             if !desktop.physical_approval_pending() {
-                if let Err(e) = desktop.controller_back() {
+                let action = if summon {
+                    pulse((side, 0.35, 20));
+                    desktop.summon_agent()
+                } else { desktop.controller_back().map(|_| ()) };
+                if let Err(e) = action {
                     eprintln!("DIRECT_BACK_ERROR {e:#}");
                 }
             }
@@ -124,6 +157,25 @@ impl Seat {
                     );
                     continue;
                 }
+                let captured = desktop.has_pointer_capture(source);
+                let hover = desktop.hovered_control(source);
+                let feedback = if modal && !hand.modal {
+                    Some((0.35, 20))
+                } else if channel == 1 && ((phase == "press" && captured) || (phase == "release" && captured_before)) {
+                    Some((0.32, 15))
+                } else if channel == 0 && phase == "press" && (captured || modal) {
+                    Some((0.35, 20))
+                } else if phase == "hover" && hover.is_some() && hover != hand.last_hover.as_ref() {
+                    Some((0.16, 10))
+                } else { None };
+                let client = desktop.take_application_feedback(source);
+                if let Some((amp, ms)) = feedback.or(client) {
+                    pulse((i, amp, ms as u32));
+                }
+                if hand.last_hover.as_ref() != desktop.hovered_control(source) {
+                    hand.last_hover = desktop.hovered_control(source).cloned();
+                }
+                hand.modal = modal;
                 if matches!(phase, "press" | "release") {
                     eprintln!(
                         "DIRECT_INPUT hand={i} channel={channel} phase={phase} captured_before={} captured_after={}",
@@ -146,5 +198,23 @@ impl Seat {
             }
         }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::MenuButton;
+    #[test]
+    fn back_and_long_summon_are_exclusive() {
+        let mut key = MenuButton::default();
+        assert_eq!(key.sample(true, 9), None);
+        assert_eq!(key.sample(false, 10), None);
+        assert_eq!(key.sample(true, 20), None);
+        assert_eq!(key.sample(false, 300), Some(false));
+        assert_eq!(key.sample(true, 500), None);
+        assert_eq!(key.sample(true, 500_000_500), Some(true));
+        assert_eq!(key.sample(true, 600_000_500), None);
+        assert_eq!(key.sample(false, 800_000_500), None);
     }
 }

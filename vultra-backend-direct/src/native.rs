@@ -144,6 +144,7 @@ pub struct Display {
     close: Close,
     projections: std::cell::OnceCell<GetProjections>,
     _stats: Arc<ValidationStats>,
+    haptic: unsafe extern "C" fn(Handle, u32, f32, u32) -> i32,
     read_controller: unsafe extern "C" fn(Handle, u32, u32, *mut ControllerRay) -> i32,
     _lib: Library,
 }
@@ -162,19 +163,20 @@ impl Display {
         validate: bool,
         stats: Arc<ValidationStats>,
         atw: bool,
-    ) -> Result<Rc<Self>> {
         ffr: bool,
+    ) -> Result<Rc<Self>> {
         unsafe {
             let lib = Library::new("libvultra-direct.so")
                 .context("load in-process direct display provider")?;
             let open: Open = *lib.get(b"vultra_direct_open\0")?;
-            let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
             let read_ffr: unsafe extern "C" fn(Handle) -> u32 = *lib.get(b"vultra_direct_ffr_state\0")?;
+            let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
             let begin = *lib.get(b"vultra_direct_begin\0")?;
             let latch = *lib.get(b"vultra_direct_latch\0")?;
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
             let close = *lib.get(b"vultra_direct_close\0")?;
+            let haptic = *lib.get(b"vultra_direct_haptic\0")?;
             let read_controller = *lib.get(b"vultra_direct_read_controller_actions\0")?;
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
@@ -199,15 +201,15 @@ impl Display {
                 ),
                 "open",
             )?;
+            let ffr_state = read_ffr(handle);
             let this = Rc::new(Self {
                 replay: Default::default(),
-            let ffr_state = read_ffr(handle);
                 handle,
                 atw,
-                hold_inputs: if atw {
-                    Some(*lib.get(b"vultra_direct_hold_inputs\0")?)
                 ffr_available: ffr_state & 1 != 0,
                 ffr_enabled: ffr_state & 2 != 0,
+                hold_inputs: if atw {
+                    Some(*lib.get(b"vultra_direct_hold_inputs\0")?)
                 } else {
                     None
                 },
@@ -225,6 +227,7 @@ impl Display {
                 close,
                 projections: std::cell::OnceCell::new(),
                 _stats: stats,
+                haptic,
                 read_controller,
                 _lib: lib,
             });
@@ -258,6 +261,9 @@ impl Display {
             );
             Ok(this)
         }
+    }
+    pub fn haptic(&self, hand: usize, amplitude: f32, milliseconds: u32) -> bool {
+        unsafe { (self.haptic)(self.handle, hand as u32, amplitude, milliseconds) != 0 }
     }
     pub fn controller_ray(&self, side: u32) -> Option<ControllerRay> {
         let mut sample = ControllerRay::default();
