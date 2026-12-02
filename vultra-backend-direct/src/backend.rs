@@ -475,6 +475,9 @@ impl Backend {
         if let Some(atlas) = &mut self.atlas {
             atlas.upload_optics(f.cmd);
         }
+        let query = if let Some(controller) = &mut self.controllers {
+            controller.prepare_queries(f.cmd, slot, f.id, self.capture.is_some() && self.frames % 16 == 0)?
+        } else { None };
         self.sampled[slot].clear();
         self.tiles.retire(slot);
         for pano in self.panoramas.iter_mut().flatten() {
@@ -864,7 +867,7 @@ impl Backend {
         let controller_eyes = scan_poses.map(|poses| self.eyes(poses));
         let draw_hands = || {
             if let (Some(controller), Some(eyes)) = (&self.controllers, &controller_eyes) {
-                controller.draw(device, f.cmd, eyes, &hands, self.controller_visuals, &self.controller_hits);
+                controller.draw(device, f.cmd, eyes, &hands, query, self.controller_visuals, &self.controller_hits);
             }
         };
         if hands_in_scan { draw_hands(); }
@@ -887,6 +890,9 @@ impl Backend {
             }
             draw_hands();
             unsafe { device.cmd_end_render_pass(f.cmd); }
+        }
+        if query.is_some() {
+            self.controllers.as_mut().unwrap().submitted_queries(slot, visible_hands, self.controller_visuals);
         }
         if visible_hands != self.last_hand_mask || (visible_hands != 0 && self.frames % 72 == 0) {
             eprintln!("DIRECT_CONTROLLERS frame={} hands={} visuals={} stereo={} path={}",

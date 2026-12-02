@@ -11,6 +11,9 @@ use xr_input_avatars::{DirectOptics, Model, load_models_for_target};
 pub(crate) struct Controllers {
     models: [Model; 2],
     pub pass: vk::RenderPass,
+    gpu: Rc<Gpu>,
+    query_pool: vk::QueryPool,
+    pending: [Option<(i64, u8)>; 2],
 }
 
 fn pose(p: Pose) -> xr::Posef {
@@ -31,8 +34,72 @@ impl Controllers {
             view: atlas.view,
             sampler: atlas.sampler,
         };
-        let models = load_models_for_target(gpu, pass, &mut Default::default(), Some(optics))?;
-        Ok(Self { models, pass })
+        let models =
+            load_models_for_target(gpu.clone(), pass, &mut Default::default(), Some(optics))?;
+        let query_pool = unsafe {
+            gpu.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::OCCLUSION)
+                    .query_count(16),
+                None,
+            )?
+        };
+        Ok(Self {
+            models,
+            pass,
+            gpu,
+            query_pool,
+            pending: [None; 2],
+        })
+    }
+
+    // Only instrument a requested capture. Slots are read after their GPU fence
+    // and only queries actually issued for a visible hand may be read.
+    pub fn prepare_queries(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        frame: i64,
+        capture: bool,
+    ) -> Result<Option<(vk::QueryPool, u32)>> {
+        let base = slot as u32 * 8;
+        let device = &self.gpu.device;
+        if let Some((previous, mask)) = self.pending[slot].take() {
+            let mut covered = [0u64; 8];
+            for (i, value) in covered.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    unsafe {
+                        device.get_query_pool_results(
+                            self.query_pool,
+                            base + i as u32,
+                            std::slice::from_mut(value),
+                            vk::QueryResultFlags::TYPE_64,
+                        )?;
+                    }
+                }
+            }
+            eprintln!(
+                "DIRECT_CONTROLLER_COVERAGE frame={previous} left_eye={:?} right_eye={:?}",
+                &covered[..4],
+                &covered[4..]
+            );
+        }
+        if !capture {
+            return Ok(None);
+        }
+        unsafe {
+            device.cmd_reset_query_pool(cmd, self.query_pool, base, 8);
+        }
+        self.pending[slot] = Some((frame, 0));
+        Ok(Some((self.query_pool, base)))
+    }
+
+    pub fn submitted_queries(&mut self, slot: usize, hands: u8, visuals: u8) {
+        if let Some((_, mask)) = &mut self.pending[slot] {
+            let eye = (if visuals & 1 != 0 { hands } else { 0 })
+                | (if visuals & 2 != 0 { hands << 2 } else { 0 });
+            *mask = eye | eye << 4;
+        }
     }
 
     pub fn draw(
@@ -41,6 +108,7 @@ impl Controllers {
         cmd: vk::CommandBuffer,
         eyes: &[Eye; 2],
         hands: &[Option<ControllerRay>; 2],
+        queries: Option<(vk::QueryPool, u32)>,
         mask: u8,
         hits: &[Option<RayFeedback>; 2],
     ) {
@@ -91,6 +159,15 @@ impl Controllers {
                             rotation: hand.aim_orientation,
                         });
                         unsafe {
+                            let query = queries.filter(|_| channel == 1).map(|(p, base)| {
+                                (
+                                    p,
+                                    base + (eye_index * 4 + usize::from(beams) * 2 + side) as u32,
+                                )
+                            });
+                            if let Some((p, i)) = query {
+                                device.cmd_begin_query(cmd, p, i, vk::QueryControlFlags::empty());
+                            }
                             self.models[side].draw_channel(
                                 cmd,
                                 &view,
@@ -101,10 +178,22 @@ impl Controllers {
                                 beams,
                                 eye_index * 3 + channel,
                             );
+                            if let Some((p, i)) = query {
+                                device.cmd_end_query(cmd, p, i);
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+impl Drop for Controllers {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.gpu.device.device_wait_idle();
+            self.gpu.device.destroy_query_pool(self.query_pool, None);
         }
     }
 }
