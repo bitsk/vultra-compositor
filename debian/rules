@@ -12,7 +12,7 @@ endif
 XR_CARGO_TARGET_DIR ?= $(CURDIR)/target
 XR_CARGO_BINARY_DIR = $(abspath $(XR_CARGO_TARGET_DIR))/$(if $(XR_CARGO_TARGET),$(XR_CARGO_TARGET)/)release
 
-override_dh_auto_build:
+override_dh_auto_build-arch:
 	CARGO_TARGET_DIR="$(XR_CARGO_TARGET_DIR)" cargo $(if $(XR_CARGO_CONFIG),--config $(XR_CARGO_CONFIG)) build --offline --locked --release $(if $(XR_CARGO_TARGET),--target $(XR_CARGO_TARGET))
 ifneq ($(XR_CARGO_BINARY_DIR),$(CURDIR)/target/release)
 	mkdir -p target/release
@@ -27,3 +27,6 @@ override_dh_auto_clean:
 
 override_dh_shlibdeps:
 	dh_shlibdeps $(if $(XR_CROSS_LIBDIR),-l$(XR_CROSS_LIBDIR)) -- $(if $(XR_CROSS_SHLIBS),-L$(XR_CROSS_SHLIBS))
+
+override_dh_auto_build-indep:
+	@:

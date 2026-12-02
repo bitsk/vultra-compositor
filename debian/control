@@ -24,3 +24,10 @@ Recommends: xr-environment-aether
 Description: single-pass direct-display HyperSpace desktop
  Projects spatial windows directly into the display's calibrated optical mesh.
  The session manager selects the desktop and owns its presentation lifetime.
+
+Package: librust-vultra-gpu-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}
+Description: Rust source for Vultra GPU resource and Vulkan interfaces
+ Installs the Cargo manifest and sources for offline Lumen SDK builds.
