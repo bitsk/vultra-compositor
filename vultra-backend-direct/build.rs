@@ -114,7 +114,9 @@ fn main() {
             "opaque-core-mesh.spv",
             &["-DOPAQUE_CORE", "-DPLANAR_DRAW", "-DLAYER_DRAW"][..],
         ),
-        ("layer.frag", "glass.spv", &[][..]),
+        ("layer.frag", "glass.spv", &["-DPLAIN_GLASS"][..]),
+        ("companion.frag", "body-only.spv", &[][..]),
+        ("companion.frag", "body-halo.spv", &["-DBODY_HALO"][..]),
         (
             "layer.frag",
             "planar-window.spv",

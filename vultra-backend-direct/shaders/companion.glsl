@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Linear nodes store bounds, skip links, and one-based triangle indices.
-// Each triangle has three positions/materials interleaved with its normals.
+// Bodies use compact analytic components and planar facets. Halos store the
+// two original coplanar faces of each angular sector.
 layout(set=0,binding=9,std430) readonly buffer CompanionMeshes { vec4 lanes[]; } companion;
 
 // Closest point on the forward ray segment. Computing the residual first
@@ -53,66 +53,72 @@ bool hit_halo(int root, vec3 o, vec3 d, out Hit hit) {
     return false;
 }
 
-void trace_faces(int node, int triangles, vec3 o, vec3 d, vec3 inv, mat3 basis,
-                 vec3 direction, inout Hit hit) {
-    int end=int(companion.lanes[node].w);
-    while(node<end){
-        vec4 lower=companion.lanes[node],upper=companion.lanes[node+1];
-        vec3 a=(lower.xyz-o)*inv,b=(upper.xyz-o)*inv;
-        vec3 lo=min(a,b),hi=max(a,b);
-        float enter=max(max(lo.x,lo.y),max(lo.z,0.));
-        float exit=min(min(hi.x,hi.y),min(hi.z,hit.t));
-        if(enter>exit){node=int(lower.w);continue;}
-        node+=2;
-        if(upper.w==0.)continue;
-        int triangle=triangles+(int(upper.w)-1)*6;
-        vec4 va=companion.lanes[triangle],vb=companion.lanes[triangle+2],vc=companion.lanes[triangle+4];
-        vec3 e1=vb.xyz-va.xyz,e2=vc.xyz-va.xyz,p=cross(d,e2);
-        float det=dot(e1,p);
-        if(abs(det)<1e-9)continue;
-        vec3 r=o-va.xyz,q=cross(r,e1);
-        float u=dot(r,p)/det,v=dot(d,q)/det,t=dot(e2,q)/det;
-        if(t<=0.||t>=hit.t||u<0.||v<0.||u+v>1.)continue;
-        vec3 weights=vec3(1.-u-v,u,v);
-        vec3 normal=basis*mat3(companion.lanes[triangle+1].xyz,
-            companion.lanes[triangle+3].xyz,companion.lanes[triangle+5].xyz)*weights;
-        if(dot(normal,direction)>=0.)continue;
-        hit.t=t;
-        hit.normal=normalize(normal);
-        hit.optical_material=dot(vec3(va.w,vb.w,vc.w),weights);
+// Use the closest point on the local-space line to avoid subtracting two
+// large squared distances at the small eye and ear radii.
+bool intersect_ellipsoid(vec3 o, vec3 d, vec3 center, vec3 inv_axes,
+                         inout float nearest, out vec3 normal) {
+    vec3 a=(o-center)*inv_axes, b=d*inv_axes;
+    float bb=dot(b,b);
+    float mid=-dot(a,b)/bb;
+    vec3 offset=fma(b,vec3(mid),a);
+    float h=1.-dot(offset,offset);
+    if (h<0.) return false;
+    float delta=sqrt(h/bb);
+    float t=mid-delta;
+    if (t<=0. || t>=nearest) return false;
+    nearest=t;
+    normal=(offset-b*delta)*inv_axes;
+    return true;
+}
+
+bool hit_volume(Shape shape, vec3 origin, vec3 direction, bool halo, out Hit hit) {
+    float radius=shape.effect.x;
+    vec3 rel=origin-shape.center_radius.xyz;
+    if (!within_sphere(rel,direction,radius,1e25)) return false;
+    mat3 basis=mat3(shape.right_width.xyz,-shape.down_height.xyz,
+                    cross(shape.down_height.xyz,shape.right_width.xyz));
+    mat3 local=transpose(basis)/radius;
+    vec3 o=local*rel,d=local*direction;
+    int root=int(shape.effect.y);
+    if (halo) return hit_halo(root,o,d,hit);
+    ivec4 header=ivec4(companion.lanes[root]);
+    hit.t=1e25;
+    vec3 closest=vec3(0.);
+    for (int i=0;i<header.y;++i) {
+        vec4 part=companion.lanes[header.x+i*2];
+        vec3 normal;
+        if(intersect_ellipsoid(o,d,part.xyz,companion.lanes[header.x+i*2+1].xyz,hit.t,normal)) {
+            closest=normal;
+            hit.optical_material=part.w;
+        }
     }
+    for(int i=0;i<header.w;++i) {
+        int face=header.z+4*i;
+        vec4 plane=companion.lanes[face];
+        float denom=dot(plane.xyz,d);
+        if(denom>=0.) continue;
+        float t=(plane.w-dot(plane.xyz,o))/denom;
+        if(t<=0. || t>=hit.t) continue;
+        vec4 p=vec4(fma(d,vec3(t),o),1.);
+        float u=dot(companion.lanes[face+1],p),v=dot(companion.lanes[face+2],p);
+        if(u<0. || v<0. || u+v>1.) continue;
+        hit.t=t;
+        closest=plane.xyz;
+        hit.optical_material=companion.lanes[face+3].x;
+    }
+    if(hit.t==1e25) return false;
+    hit.normal=normalize(basis*closest);
+    return true;
 }
 
 bool hit_companion(Shape shape, vec3 origin, vec3 direction, out Hit hit) {
-    float radius = shape.effect.x;
-    vec3 rel = origin-shape.center_radius.xyz;
-    if (!within_sphere(rel,direction,radius,1e25)) return false;
-    mat3 basis = mat3(shape.right_width.xyz,-shape.down_height.xyz,
-                      cross(shape.down_height.xyz,shape.right_width.xyz));
-    mat3 model_from_world = transpose(basis)/radius;
-    vec3 o = model_from_world*rel, d = model_from_world*direction;
-    int root = int(shape.effect.y);
-    if (shape.effect.z>=0.) return hit_halo(root,o,d,hit);
-    vec4 header = companion.lanes[0];
-    vec3 inv = mix(vec3(-1),vec3(1),greaterThanEqual(d,vec3(0)))/max(abs(d),vec3(1e-6));
-    hit.t = 1e25;
-    if (root==int(header.y)) {
-        for (int i=0; i<int(header.z); ++i) {
-            vec4 part = companion.lanes[root+2*i];
-            vec3 scale = companion.lanes[root+2*i+1].xyz;
-            if (within_sphere((o-part.xyz)*scale,d*scale,1.,hit.t))
-                trace_faces(int(part.w),int(header.x),o,d,inv,basis,direction,hit);
-        }
-    } else {
-        trace_faces(root,int(header.x),o,d,inv,basis,direction,hit);
-    }
-    return hit.t<1e25;
+    return hit_volume(shape,origin,direction,shape.effect.z>=0.,hit);
 }
 
-vec2 shade_companion(int channel,Shape shape,Hit hit,vec3 ray) {
+vec2 shade_volume(int channel,Shape shape,Hit hit,vec3 ray,bool halo) {
     vec3 porcelain=vec3(.81,.87,.92);
     vec3 aether=mix(scene.glass.rgb,scene.accent.rgb,.35)*.65+porcelain*.35;
-    if(shape.effect.z>=0.){
+    if(halo){
         float arc=1.-smoothstep(shape.effect.z,shape.effect.z+.02,hit.optical_material);
         float alpha=mix(.13,.60,arc);
         return vec2(mix(aether[channel],porcelain[channel],.49)*alpha,alpha);
@@ -125,4 +131,8 @@ vec2 shade_companion(int channel,Shape shape,Hit hit,vec3 ray) {
     if(hit.optical_material<0.)
         colour=vec3(.040,.064,.083)[channel]+porcelain[channel]*pow(light,8.)*.13;
     return vec2(colour*shape.effect.w,shape.effect.w);
+}
+
+vec2 shade_companion(int channel,Shape shape,Hit hit,vec3 ray) {
+    return shade_volume(channel,shape,hit,ray,shape.effect.z>=0.);
 }

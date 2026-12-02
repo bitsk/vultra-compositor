@@ -33,6 +33,25 @@ fn island(curve: f32) -> Vec<Surface> {
         .collect()
 }
 #[test]
+fn companion_fusion_uses_the_concentric_enclosing_halo() {
+    let surface = |radius, progress| Surface {
+        effect: SurfaceEffect::Mesh { radius, root: 0, progress, opacity: 0.8 },
+        ..island(0.)[0]
+    };
+    let body = surface(0.07, None);
+    let halo = surface(0.09, Some(0.5));
+    let mut displaced = body;
+    displaced.frame.position[0] += 0.01;
+    use crate::companion::enclosing_halo;
+    assert_eq!(enclosing_halo(&[body, halo]), Some((1, 0)));
+    assert_eq!(enclosing_halo(&[halo, body]), Some((0, 1)));
+    assert_eq!(enclosing_halo(&[halo, displaced]), None);
+    assert_eq!(enclosing_halo(&[halo, surface(0.1, None)]), None);
+    assert_eq!(enclosing_halo(&[body, body]), None);
+    assert_eq!(enclosing_halo(&[body, halo, body]), None);
+}
+
+#[test]
 fn adjacent_static_patches_fit_without_dropping_a_panel() {
     for r in [0., 2.] {
         let s = island(r);

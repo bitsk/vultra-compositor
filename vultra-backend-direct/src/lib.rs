@@ -69,7 +69,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 25]; 2],
+    pipelines: [[vk::Pipeline; 27]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -102,7 +102,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 25]; 2],
+            pipelines: [[vk::Pipeline::null(); 27]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -286,6 +286,8 @@ impl Graphics {
             (4, layer, shader!("window.spv")),
             (22, layer, shader!("flat-window.spv")),
             (5, layer, shader!("rank-glass.spv")),
+            (25, layer, shader!("body-only.spv")),
+            (26, layer, shader!("body-halo.spv")),
             (6, layer, shader!("rank-window.spv")),
             (10, shader!("planar-mesh.spv"), shader!("planar-window.spv")),
         ];
@@ -354,7 +356,7 @@ impl Graphics {
                     continue;
                 }
                 let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(i == 0 && (slot < 15 || slot == 16 || slot == 22))
+                    .depth_test_enable(i == 0 && (slot < 15 || matches!(slot, 16 | 22 | 25 | 26)))
                     .depth_write_enable(i == 0 && slot == 16)
                     .depth_compare_op(vk::CompareOp::LESS);
                 let info = vk::GraphicsPipelineCreateInfo::default()
@@ -827,6 +829,11 @@ impl DirectRenderer {
                 }
                 let ordered = n < 2 || region.ordered;
                 let ranked = !ordered || p > 1;
+                let pair = if ranked && p == 0 {
+                    companion::enclosing_halo(&region.surfaces)
+                } else {
+                    None
+                };
                 let fused = !self.graphics.atw
                     && p == 1
                     && matches!(region.surfaces.as_slice(),
@@ -950,6 +957,8 @@ impl DirectRenderer {
                         }
                         (_, _) if projection_sky => 20,
                         (_, _) if fused => 15,
+                        (_, _) if pair.is_some() => 26,
+                        (3, _) if matches!(surface.effect, SurfaceEffect::Mesh { .. }) => 25,
                         (3, false) if self.scene_optimizations
                             && texture.is_some()
                             && surface.frame.curve == 0.
@@ -1025,6 +1034,8 @@ impl DirectRenderer {
                 };
                 if fused {
                     draw(0, -1);
+                } else if let Some((halo, body)) = pair {
+                    draw(halo, body as i32);
                 } else if p == 0 && n == 2 && ranked {
                     // Each channel of surface 0 lies on exactly one side of
                     // surface 1. Draw surface 1 once between the two halves.

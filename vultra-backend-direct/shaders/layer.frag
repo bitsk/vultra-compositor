@@ -3,7 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 // A sampled window has no companion mesh. Ranked draws still query other
 // surfaces, including their real mesh intersections, when ordering the ray.
-#if defined(CHECK_RANK) || (!defined(TEXTURE_INPUT) && !defined(PROJECTION_DRAW))
+#if defined(CHECK_RANK) || (!defined(TEXTURE_INPUT) && !defined(PROJECTION_DRAW) && !defined(PLAIN_GLASS))
 #define COMPANION_FRAGMENT
 #endif
 #include "scene_block.glsl"
@@ -143,7 +143,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     Hit h;
     if (!intersect_shape(s,eye.origin.xyz,ray,h) ||
         !in_rank(h.t,i,optical,ray)) return vec2(0.);
-#ifndef TEXTURE_INPUT
+#if defined(COMPANION_FRAGMENT) && !defined(TEXTURE_INPUT)
     if (s.effect.x>0.) return shade_companion(c,s,h,ray);
 #endif
     if (s.material.x == -2.) return glass_channel(c,s,h.normal,ray,0.);

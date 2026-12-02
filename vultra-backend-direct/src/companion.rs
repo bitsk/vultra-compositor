@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stackless BVH of the same static skin triangles used by the OpenXR renderer.
+//! Optical intersections of the canonical skin facets, ellipsoids and halo.
 use crate::scene::{Eye, Surface, SurfaceEffect};
 use anyhow::{Context, Result};
 use ash::vk;
@@ -9,8 +9,6 @@ use std::rc::Rc;
 use vultra_gpu::{Buffer, Gpu};
 use xr_agent_avatar::{Model, Presentation, mesh};
 
-type Vertex = [f32; 7];
-type Triangle = [Vertex; 3];
 type Lane = [f32; 4];
 
 pub(crate) struct Meshes {
@@ -21,35 +19,14 @@ pub(crate) struct Meshes {
 
 impl Meshes {
     pub fn new(gpu: Rc<Gpu>) -> Result<Self> {
-        let mut triangles = Vec::new();
-        let mut lanes = vec![[0.; 4]];
+        let mut lanes = Vec::new();
         let mut roots = [0; 6];
         for model in Model::ALL {
             roots[model as usize] = lanes.len() as u32;
-            match model {
-                Model::Halo => pack_halo(&mut lanes),
-                Model::Porcelain => {
-                    // Each original component is convex inside its analytic ellipsoid.
-                    // A matching bound leads to the original triangles and materials.
-                    let start = lanes.len();
-                    lanes[0][1] = start as f32;
-                    lanes[0][2] = mesh::PORCELAIN_PARTS.len() as f32;
-                    lanes.resize(start + 2 * mesh::PORCELAIN_PARTS.len(), [0.; 4]);
-                    for (i, part) in mesh::PORCELAIN_PARTS.iter().enumerate() {
-                        lanes[start + i * 2] = crate::scene::lane(part.center, lanes.len() as f32);
-                        lanes[start + i * 2 + 1] =
-                            crate::scene::lane(part.axes.map(f32::recip), 0.);
-                        pack_bvh(&mut lanes, &mut triangles, part.vertices());
-                    }
-                }
-                _ => pack_bvh(&mut lanes, &mut triangles, mesh::vertices(model)),
-            }
-        }
-        lanes[0][0] = lanes.len() as f32;
-        for triangle in triangles {
-            for [x, y, z, nx, ny, nz, material] in triangle {
-                lanes.push([x, y, z, material]);
-                lanes.push([nx, ny, nz, 0.]);
+            if model == Model::Halo {
+                pack_halo(&mut lanes);
+            } else {
+                pack_body(&mut lanes, model);
             }
         }
         let data = unsafe { crate::bytes(&lanes) };
@@ -146,39 +123,59 @@ fn pack_halo(lanes: &mut Vec<Lane>) {
     lanes.push([end[1][0], end[1][1], end[2][0], end[2][1]]);
 }
 
-fn pack_bvh(lanes: &mut Vec<Lane>, triangles: &mut Vec<Triangle>, vertices: Vec<Vertex>) {
-    let mut items: Vec<_> = vertices
-        .chunks_exact(3)
-        .map(|triangle| [triangle[0], triangle[1], triangle[2]])
-        .collect();
-    build(lanes, triangles, &mut items);
+/// Each smooth component has an analytic quadric. Each flat face carries
+/// its plane, two barycentric covectors, material and original facet normal.
+fn pack_body(lanes: &mut Vec<Lane>, model: Model) {
+    use hyperspace_scene::spatial::{dot, scale, sub};
+    let root = lanes.len();
+    lanes.push([0.; 4]);
+    let ellipses = mesh::ellipsoids(model);
+    for e in ellipses {
+        lanes.push(crate::scene::lane(e.center, e.glaze));
+        lanes.push(crate::scene::lane(e.axes.map(f32::recip), 0.));
+    }
+    let faces = mesh::facets(model);
+    let start = lanes.len();
+    for triangle in faces.chunks_exact(3) {
+        let point = |i: usize| <[f32; 3]>::try_from(&triangle[i][0..3]).unwrap();
+        let a = point(0);
+        let e = sub(point(1), a);
+        let f = sub(point(2), a);
+        let ee = dot(e, e);
+        let ff = dot(f, f);
+        let ef = dot(e, f);
+        let det = ee * ff - ef * ef;
+        let u = scale(sub(scale(e, ff), scale(f, ef)), 1. / det);
+        let v = scale(sub(scale(f, ee), scale(e, ef)), 1. / det);
+        let normal = triangle[0][3..6].try_into().unwrap();
+        lanes.push(crate::scene::lane(normal, dot(a, normal)));
+        lanes.push(crate::scene::lane(u, -dot(u, a)));
+        lanes.push(crate::scene::lane(v, -dot(v, a)));
+        lanes.push([triangle[0][6], 0., 0., 0.]);
+    }
+    lanes[root] = [
+        (root + 1) as f32,
+        ellipses.len() as f32,
+        start as f32,
+        (faces.len() / 3) as f32,
+    ];
 }
 
-fn build(lanes: &mut Vec<Lane>, triangles: &mut Vec<Triangle>, items: &mut [Triangle]) {
-    let index = lanes.len();
-    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for vertex in items.iter().flatten() {
-        for axis in 0..3 {
-            lo[axis] = lo[axis].min(vertex[axis]);
-            hi[axis] = hi[axis].max(vertex[axis]);
-        }
+/// The enclosing halo supplies the scissor and calibration mesh for both draws.
+pub(super) fn enclosing_halo(surfaces: &[Surface]) -> Option<(usize, usize)> {
+    let [a, b] = surfaces else { return None };
+    if a.frame.position != b.frame.position {
+        return None;
     }
-    lanes.extend([[0.; 4]; 2]);
-    let leaf = if let [triangle] = items {
-        triangles.push(*triangle);
-        triangles.len() as f32
-    } else {
-        let axis = (0..3)
-            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
-            .expect("mesh bounds have three dimensions");
-        let centroid = |item: &Triangle| item[0][axis] + item[1][axis] + item[2][axis];
-        let middle = items.len() / 2;
-        items.select_nth_unstable_by(middle, |a, b| centroid(a).total_cmp(&centroid(b)));
-        let (left, right) = items.split_at_mut(middle);
-        build(lanes, triangles, left);
-        build(lanes, triangles, right);
-        0.
+    let mesh = |s: &Surface| match s.effect {
+        SurfaceEffect::Mesh {
+            radius, progress, ..
+        } => Some((radius, progress.is_some())),
+        _ => None,
     };
-    lanes[index] = crate::scene::lane(lo.map(|x| x - 1e-6), lanes.len() as f32);
-    lanes[index + 1] = crate::scene::lane(hi.map(|x| x + 1e-6), leaf);
+    match (mesh(a)?, mesh(b)?) {
+        ((r, true), (s, false)) if r >= s => Some((0, 1)),
+        ((r, false), (s, true)) if s >= r => Some((1, 0)),
+        _ => None,
+    }
 }
