@@ -2,6 +2,8 @@
 //! Rectilinear Vulkan stereo output and explicit DMA-BUF encoder handoff.
 
 mod output;
+#[cfg(feature = "vaapi")]
+pub mod vaapi;
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -46,6 +48,7 @@ pub enum EncoderRelease {
 /// constructing the backend, then consumes exported image FDs through this API.
 pub trait Encoder {
     fn submit(&mut self, frame: StereoFrame) -> Result<EncoderRelease>;
+    fn finish(&mut self) -> Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -287,12 +290,13 @@ pub struct Backend<E: Encoder> {
     streams: DmabufStream,
     renderer: DirectRenderer,
     last_companion: Option<xr_agent_avatar::Presentation>,
-    output: Output,
+    outputs: [Output; 2],
+    current: usize,
     encoder: E,
     profile: DeviceCapabilityProfile,
     views: [View; 2],
     eye_rects: [[u32; 4]; 2],
-    image_state: ImageState,
+    image_states: [ImageState; 2],
 }
 
 enum ImageState {
@@ -335,10 +339,13 @@ impl<E: Encoder> Backend<E> {
         let output =
             Output::new(Rc::clone(&gpu), extent, format).context("create WiVRn video target")?;
         let renderer = DirectRenderer::new_rectilinear(Rc::clone(&gpu), output.pass)?;
+        let second =
+            Output::new(Rc::clone(&gpu), extent, format).context("create second WiVRn target")?;
         let queue = Queue::new(Rc::clone(&gpu))?;
         Ok(Self {
             queue,
-            output,
+            outputs: [output, second],
+            current: 0,
             renderer,
             last_companion: None,
             encoder,
@@ -349,7 +356,7 @@ impl<E: Encoder> Backend<E> {
             sampled: Vec::new(),
             panels: PanelImages::new(Rc::clone(&gpu)),
             streams: DmabufStream::new(gpu, AlphaView::Unorm),
-            image_state: ImageState::Initial,
+            image_states: [ImageState::Initial, ImageState::Initial],
         })
     }
 
@@ -367,14 +374,17 @@ impl<E: Encoder> Backend<E> {
 
     pub fn finish(&mut self) -> Result<()> {
         self.queue.retire()?;
-        if let ImageState::Released(EncoderRelease::Pending(fd)) =
-            std::mem::replace(&mut self.image_state, ImageState::Unavailable)
-        {
-            self.queue.retire_encoder(fd)?;
+        for state in &mut self.image_states {
+            if let ImageState::Released(EncoderRelease::Pending(fd)) =
+                std::mem::replace(state, ImageState::Unavailable)
+            {
+                self.queue.retire_encoder(fd)?;
+            }
         }
         self.sampled.clear();
         self.streams.release_dmabufs()?;
-        self.streams.drain()
+        self.streams.drain()?;
+        self.encoder.finish()
     }
 
     fn scene_surfaces(&mut self, scene: &Scene, frame_time_ns: i64) -> Result<Vec<Surface>> {
@@ -434,7 +444,10 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
     }
 
     fn present(&mut self, scene: &Scene) -> Result<()> {
-        let release = match std::mem::replace(&mut self.image_state, ImageState::Unavailable) {
+        let release = match std::mem::replace(
+            &mut self.image_states[self.current],
+            ImageState::Unavailable,
+        ) {
             ImageState::Initial => None,
             ImageState::Released(release) => Some(release),
             ImageState::Unavailable => {
@@ -444,8 +457,9 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
         self.queue.retire()?;
         self.sampled.clear();
         self.panels.retire(0);
-        let image = self.output.dmabuf()?;
-        self.queue.begin(self.output.image, release.is_none())?;
+        let image = self.outputs[self.current].dmabuf()?;
+        self.queue
+            .begin(self.outputs[self.current].image, release.is_none())?;
         if let Some(panorama) = &mut self.panorama {
             panorama.record_upload(self.queue.cmd, 0)?;
         }
@@ -517,11 +531,11 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
             d.cmd_begin_render_pass(
                 self.queue.cmd,
                 &vk::RenderPassBeginInfo::default()
-                    .render_pass(self.output.pass)
-                    .framebuffer(self.output.framebuffer)
+                    .render_pass(self.outputs[self.current].pass)
+                    .framebuffer(self.outputs[self.current].framebuffer)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D::default(),
-                        extent: self.output.extent,
+                        extent: self.outputs[self.current].extent,
                     })
                     .clear_values(&clears),
                 vk::SubpassContents::INLINE,
@@ -534,16 +548,19 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
             &surfaces,
             &theme,
             panorama,
-            self.output.extent,
+            self.outputs[self.current].extent,
         )?;
         unsafe { self.queue.gpu.device.cmd_end_render_pass(self.queue.cmd) };
-        let acquire = self.queue.submit(self.output.image, release)?;
+        let acquire = self
+            .queue
+            .submit(self.outputs[self.current].image, release)?;
         let release = self.encoder.submit(StereoFrame {
             image,
             eye_rects: self.eye_rects,
             acquire,
         })?;
-        self.image_state = ImageState::Released(release);
+        self.image_states[self.current] = ImageState::Released(release);
+        self.current ^= 1;
         self.last_companion = companion;
         Ok(())
     }

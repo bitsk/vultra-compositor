@@ -21,3 +21,23 @@ panoramas. Each texture is checked against its manifest SHA-256. The Aether
 compiler validates optical materials against the decoded texture before startup.
 Use the system panel or send `SetAetherPreset` with `xr-shellctl` on the scene
 socket to switch themes. The QSP1 camera configuration enables Lingtou.
+
+## Continuous WiVRn host encoding
+
+Enable the `vaapi` crate feature on `vultra-backend-wivrn`. Building needs
+pkg-config, GStreamer 1.24 or later development files for app, video, allocators
+and VA, plus libva. At runtime the Intel render node must support VA VPP and the
+requested low-power encoder. The pipeline takes tiled AR24 DMA-BUFs from two
+reusable Vulkan slots and sends Annex B H.264 or HEVC access units to the supplied
+Rust writer. The producer waits for the acquire fence and VA conversion completion.
+Drain the backend before closing the output.
+
+The Intel regression requires the Khronos validation layer and FFmpeg for pixel
+verification. Run it with the Intel ICD and a writable shared NVMe build root.
+
+```sh
+cargo test --offline --locked -p vultra-backend-wivrn --features vaapi --test host_vulkan continuous_va_stereo -- --ignored --exact --nocapture
+```
+
+NV12 carries the composited color image. Remote passthrough additionally requires
+alpha and view metadata negotiated by the streaming runtime.

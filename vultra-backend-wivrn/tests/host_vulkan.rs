@@ -139,6 +139,10 @@ struct Readback {
 }
 
 impl Encoder for Readback {
+    fn finish(&mut self) -> Result<()> {
+        ensure!(self.frames > 0, "no readback frames");
+        Ok(())
+    }
     fn submit(&mut self, frame: StereoFrame) -> Result<EncoderRelease> {
         let image = frame.image;
         assert_eq!(frame.eye_rects, [[0, 0, 64, 64], [64, 0, 64, 64]]);
@@ -356,9 +360,157 @@ fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "vaapi")]
+#[test]
+#[ignore = "requires Intel Vulkan, GStreamer VA encoders and libav decoders"]
+fn continuous_va_stereo() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::{fs, path::PathBuf, process::Command};
+    use vultra_backend_wivrn::vaapi::{Codec, VaEncoder};
+    let frames = 64;
+    let root =
+        PathBuf::from(std::env::var_os("LUMEN_BUILD_ROOT").context("missing shared build root")?)
+            .join("host");
+    let fd_count = || -> Result<usize> { Ok(fs::read_dir("/proc/self/fd")?.count()) };
+    for (codec, extension) in [(Codec::H264, "h264"), (Codec::H265, "hevc")] {
+        let before = fd_count()?;
+        let (gpu, stats) = intel_device()?;
+        let profile = DeviceCapabilityProfile {
+            form_factor: FormFactor::WirelessStreamHmd,
+            tracking_dof: TrackingDof::Six,
+            horizontal: FieldOfView::degrees(90.).unwrap(),
+            vertical: FieldOfView::degrees(90.).unwrap(),
+            supported_blend_modes: vec![BlendMode::AlphaBlend],
+            input_capabilities: Vec::new(),
+        };
+        let views = [-0.032, 0.032].map(|x| View {
+            rotation_xyzw: [0., 0., 0., 1.],
+            position: [x, 0., 0.],
+            fov: [-1., 1., 1., -1.],
+        });
+        let format = DmabufFormat {
+            fourcc: u32::from_le_bytes(*b"AR24"),
+            modifier: 0x0100_0000_0000_0002,
+            memory_planes: 1,
+        };
+        let stream = root.join(format!("va-stereo-{}.{extension}", std::process::id()));
+        let encoder = VaEncoder::new(
+            codec,
+            [320, 240],
+            60,
+            format.modifier,
+            fs::File::create_new(&stream)?,
+        )?;
+        let mut backend = Backend::new(gpu, [160, 240], format, profile, views, None, encoder)?;
+        let mut panel = Geometry {
+            source: SurfaceSource::AnalyticGlass,
+            id: "glass".into(),
+            frame: Frame::new([0., 0., -0.85], [0.3, 0.3], [60., 60.], [0.; 3]),
+            radius: 0.,
+            rim: 0.,
+            border: 0.,
+            material: 0.,
+            anchor: [0.; 3],
+            group: "glass".into(),
+            layer: 0.,
+            tint: [1., 0.4, 0.2, 0.5],
+            controls: [0.; 4],
+        };
+        let dock = Frame::new([0., -0.25, -0.85], [0.2, 0.05], [200., 50.], [0.; 3]);
+        for i in 0..frames {
+            panel.frame.position[0] = (i as f32 * 0.12).sin() * 0.12;
+            backend.present(&Scene {
+                surfaces: std::slice::from_ref(&panel),
+                updated_panels: None,
+                theme: Sky::Clear,
+                panorama_visible: false,
+                companion: Some(CompanionScene {
+                    model: CompanionModel::Crystal,
+                    dock,
+                    focus: None,
+                    target: None,
+                    progress: Some(i as f32 / frames as f32),
+                    fullscreen: false,
+                }),
+            })?;
+            ensure!(
+                backend.last_companion().is_some(),
+                "missing companion on frame {i}"
+            );
+        }
+        backend.finish()?;
+        drop(backend);
+        let encoded_bytes = fs::metadata(&stream)?.len();
+        let parse = if extension == "h264" {
+            "h264parse"
+        } else {
+            "h265parse"
+        };
+        let decode = if extension == "h264" {
+            "avdec_h264"
+        } else {
+            "avdec_h265"
+        };
+        let decoded = Command::new("gst-launch-1.0")
+            .args(["-q", "filesrc"])
+            .arg(format!("location={}", stream.display()))
+            .args([
+                "!",
+                parse,
+                "!",
+                decode,
+                "!",
+                "videoconvert",
+                "!",
+                "video/x-raw,format=GRAY8",
+                "!",
+                "fdsink",
+                "fd=1",
+            ])
+            .output()?;
+        fs::remove_file(stream)?;
+        ensure!(
+            decoded.status.success(),
+            "decode failed: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        ensure!(
+            decoded.stdout.len() == 320 * 240 * frames,
+            "unexpected decoded frame count"
+        );
+        for eye_frame in decoded.stdout.chunks_exact(320 * 240) {
+            for eye in 0..2 {
+                let mut min = u8::MAX;
+                let mut max = 0;
+                for row in eye_frame.chunks_exact(320) {
+                    for value in &row[160 * eye..160 * (eye + 1)] {
+                        min = min.min(*value);
+                        max = max.max(*value);
+                    }
+                }
+                ensure!(max - min > 20, "decoded eye is blank");
+            }
+        }
+        let errors = stats.errors.load(Relaxed);
+        let warnings = stats.warnings.load(Relaxed);
+        let delta = fd_count()? as isize - before as isize;
+        eprintln!(
+            "VA_CONTINUOUS codec={extension} frames={frames} bytes={encoded_bytes} errors={errors} warnings={warnings} FD_DELTA={delta}"
+        );
+        ensure!(
+            errors == 0 && warnings == 0 && delta == 0,
+            "continuous VA encoder regression"
+        );
+    }
+    Ok(())
+}
+
 struct Vaapi;
 
 impl Encoder for Vaapi {
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    } // Each probe waits for its encoder process.
     fn submit(&mut self, frame: StereoFrame) -> Result<EncoderRelease> {
         use std::os::unix::process::CommandExt;
 
