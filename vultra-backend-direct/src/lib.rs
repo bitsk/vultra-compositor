@@ -1190,15 +1190,6 @@ impl DirectRenderer {
                 let clip=if let Some(region)=self.producer_clip {
                     let Some(hit)=intersect_scissor(d.scissor,region) else{return}; hit
                 } else { d.scissor };
-                device.cmd_set_viewport(
-                    cmd,
-                    0,
-                    &[vk::Viewport {
-                        min_depth: z,
-                        max_depth: z,
-                        ..viewport
-                    }],
-                );
                 let pass_index = usize::from(
                     stats.overwrites_panel || self.graphics.pipelines[0][0] == vk::Pipeline::null(),
                 );
@@ -1215,7 +1206,12 @@ impl DirectRenderer {
                     &[d.set],
                     &[d.offset],
                 );
-                device.cmd_push_constants(cmd, layout, stages, 64, bytes(&d.params));
+                // Constant clip depth preserves the layer's D16 code with one
+                // viewport per eye. A density-map pass patches viewport state
+                // in every GMEM bin whenever a draw changes that state.
+                let mut params = d.params;
+                params[2] = i32::from_ne_bytes(z.to_ne_bytes());
+                device.cmd_push_constants(cmd, layout, stages, 64, bytes(&params));
                 device.cmd_set_scissor(cmd, 0, &[clip]);
                 let mut range = (d.first, d.count);
                 if let Some(rows) = self.panel_ranges.as_ref().map(|r| &r[eye_index])

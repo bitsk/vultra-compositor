@@ -109,7 +109,7 @@ vec3 planar_hit(vec3 ray, Shape shape) {
 
 void main() {
     mat2 rot = mat2(eye.panel_rotation.xy, eye.panel_rotation.zw);
-    gl_Position = vec4(rot * position_red.xy, 0, 1);
+    gl_Position = vec4(rot * position_red.xy, intBitsToFloat(eye.draw.z), 1);
 #ifdef SKY_ONLY
     vec3 red_ray, green_ray, blue_ray;
 #endif
