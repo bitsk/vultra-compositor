@@ -653,7 +653,7 @@ fn export_gtk_optical_occlusion() {
             stats.surface_pixels[e] +=
                 u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
         }
-        optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), false, &mut stats);
+        optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), &mut stats);
         assert!(stats.culled_scissor_pixels > 32768);
         for d in draws {
             commands.extend_from_slice(&[

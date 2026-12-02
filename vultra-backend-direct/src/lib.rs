@@ -1113,8 +1113,7 @@ impl DirectRenderer {
             }
             if !covers[eye_index].is_empty() {
                 let rows = self.panel_ranges.as_ref().map(|r| &r[eye_index]);
-                optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows,
-                    panel_ranges.is_some(), &mut stats);
+                optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows, &mut stats);
             }
             let viewport = vk::Viewport {
                 x: area.offset.x as f32,

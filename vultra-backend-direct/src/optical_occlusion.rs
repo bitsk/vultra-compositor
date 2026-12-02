@@ -17,16 +17,11 @@ pub(super) fn trim(
     eye: &Eye,
     eye_index: usize,
     rows: Option<&PanelRows>,
-    preserve_background: bool,
     stats: &mut VisibilityStats,
 ) {
     let mut result = Vec::with_capacity(draws.len() + covers.len());
     let across_x = eye.panel_rotation[2] != 0.;
     for (i, d) in draws.drain(..).enumerate() {
-        if preserve_background && d.pipeline <= 2 {
-            result.push(d);
-            continue;
-        }
         let best = covers
             .iter()
             .filter(|(j, _)| *j > i)
