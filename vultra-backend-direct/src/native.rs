@@ -131,6 +131,8 @@ pub struct Display {
     >,
     handle: Handle,
     pub atw: bool,
+    pub ffr_available: bool,
+    pub ffr_enabled: bool,
     hold_inputs: Option<unsafe extern "C" fn(Handle, u32)>,
     scanout: Option<unsafe extern "C" fn(Handle, *mut Scanout) -> i32>,
     pub info: DisplayGpu,
@@ -153,7 +155,7 @@ fn check(code: i32, operation: &str) -> Result<()> {
 
 impl Display {
     pub fn open(xcb: bool, validate: bool, stats: Arc<ValidationStats>) -> Result<Rc<Self>> {
-        Self::open_with_atw(xcb, validate, stats, false)
+        Self::open_with_atw(xcb, validate, stats, false, true)
     }
     pub fn open_with_atw(
         xcb: bool,
@@ -161,11 +163,13 @@ impl Display {
         stats: Arc<ValidationStats>,
         atw: bool,
     ) -> Result<Rc<Self>> {
+        ffr: bool,
         unsafe {
             let lib = Library::new("libvultra-direct.so")
                 .context("load in-process direct display provider")?;
             let open: Open = *lib.get(b"vultra_direct_open\0")?;
             let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
+            let read_ffr: unsafe extern "C" fn(Handle) -> u32 = *lib.get(b"vultra_direct_ffr_state\0")?;
             let begin = *lib.get(b"vultra_direct_begin\0")?;
             let latch = *lib.get(b"vultra_direct_latch\0")?;
             let present = *lib.get(b"vultra_direct_present\0")?;
@@ -188,7 +192,7 @@ impl Display {
             let mut info = MaybeUninit::uninit();
             check(
                 open(
-                    u32::from(xcb) + 2 * u32::from(atw),
+                    u32::from(xcb) | (u32::from(atw) << 1) | (u32::from(!ffr) << 2),
                     if validate { &debug } else { ptr::null() },
                     &mut handle,
                     info.as_mut_ptr(),
@@ -197,10 +201,13 @@ impl Display {
             )?;
             let this = Rc::new(Self {
                 replay: Default::default(),
+            let ffr_state = read_ffr(handle);
                 handle,
                 atw,
                 hold_inputs: if atw {
                     Some(*lib.get(b"vultra_direct_hold_inputs\0")?)
+                ffr_available: ffr_state & 1 != 0,
+                ffr_enabled: ffr_state & 2 != 0,
                 } else {
                     None
                 },

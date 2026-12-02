@@ -40,7 +40,7 @@ float colatitude(float y) {
     float p=1.5707288+a*(-0.2121144+a*(0.0742610-a*0.0187293));
     return half_pi-sign(y)*(half_pi-sqrt(1.-a)*p);
 }
-float panorama_colour(int c,float sky,vec3 ray) {
+vec2 panorama_uv(int c,vec3 ray) {
     const float pi=3.14159265359;
     vec4 arc=c==0 ? angular_r : (c==1 ? angular_g : angular_b);
     float h=length(ray.xz), blend_h=horizontal[c];
@@ -57,7 +57,10 @@ float panorama_colour(int c,float sky,vec3 ray) {
         uv=vec2(lon,lat);
     }
     uv.x+=.5+scene.settings.w/(2.*pi);
-    float colour=textureLod(background_source,uv,0.)[c];
+    return uv;
+}
+float panorama_colour(int c,float sky,vec3 ray) {
+    float colour=textureLod(background_source,panorama_uv(c,ray),0.)[c];
     return mix(sky,colour,scene.settings.y);
 }
 #endif

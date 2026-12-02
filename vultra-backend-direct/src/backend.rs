@@ -672,7 +672,7 @@ impl Backend {
                     && old.settled
                     && old.revision == self.revision
                     && f.predicted_ns.saturating_sub(old.predicted) < 350_000_000
-                    && old.near(&poses, 1.5, 0.002)
+                    && old.near(&poses, 0.10, 0.0003)
                     && old.presentation.map(|p| (p.model, p.halo_progress))
                         == companion.map(|p| (p.model, p.halo_progress))
             });
@@ -684,6 +684,11 @@ impl Backend {
                 && mature.is_some_and(|(old, _)| !old.near(&poses, 0.5, 0.002))
                 && !focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)))
                 && latch_ns - self.last_native_latch >= 250_000_000;
+            // The scene worker owns UI changes, not head motion. Its latest
+            // immutable scene can be drawn natively from fresh 6DoF eye poses
+            // while the next UI tick is still running.
+            let native_budget = full_cost > 0 && full_cost <= physical * 3 / 4;
+            let waiting_for_scene = !self.scene_ready && !native_budget;
             let produce = !refresh_estimate && self.job.is_none()
                 && self.scene_ready
                 && !static_source
@@ -696,10 +701,10 @@ impl Backend {
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
                     && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
                     && crate::atw::within_turn(&old.poses, &poses)
-                    && (static_source || self.job.is_some() || !self.scene_ready || produce)
+                    && (static_source || self.job.is_some() || waiting_for_scene || produce)
             });
             reuse_fallback = reuse.is_none() && mature.is_some()
-                && (self.job.is_some() || !self.scene_ready || produce);
+                && (self.job.is_some() || waiting_for_scene || produce);
             let capturing = reuse.is_none() || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
@@ -933,7 +938,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -975,7 +980,9 @@ impl Backend {
                 self.revision,
                 src.map_or(0, |s| s.revision),
                 warp_stats.hidden_pixels[0],
-                warp_stats.hidden_pixels[1]
+                warp_stats.hidden_pixels[1],
+                u8::from(self.display.ffr_available),
+                u8::from(self.display.ffr_enabled)
             );
         }
         self.display.present()?;

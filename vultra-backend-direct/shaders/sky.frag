@@ -30,10 +30,18 @@ void main() {
         inside_lens(green_uv) ? camera_colour(1,green_ray) : 0.,
         inside_lens(red_blue_uv.zw) ? camera_colour(2,blue_ray) : 0., alpha);
 #elif defined(HAS_PANORAMA)
-    out_color=vec4(
-        inside_lens(red_blue_uv.xy) ? panorama_colour(0,sky_radiance.r,red_ray) : 0.,
-        inside_lens(green_uv) ? panorama_colour(1,sky_radiance.g,green_ray) : 0.,
-        inside_lens(red_blue_uv.zw) ? panorama_colour(2,sky_radiance.b,blue_ray) : 0., alpha);
+    bvec3 coverage=bvec3(inside_lens(red_blue_uv.xy),inside_lens(green_uv),inside_lens(red_blue_uv.zw));
+    vec3 colour=vec3(0.);
+    if (any(coverage)) {
+        vec2 r=panorama_uv(0,red_ray), g=panorama_uv(1,green_ray), b=panorama_uv(2,blue_ray);
+        // Coalesce identical fetches only. Distinct calibrated rays keep
+        // separate subpixel texture coordinates, including at the seam.
+        vec3 centre=textureLod(background_source,g,0.).rgb;
+        colour=vec3(all(equal(r,g)) ? centre.r : textureLod(background_source,r,0.).r,
+                    centre.g, all(equal(b,g)) ? centre.b : textureLod(background_source,b,0.).b);
+        colour=mix(vec3(0.),mix(sky_radiance,colour,scene.settings.y),coverage);
+    }
+    out_color=vec4(colour,alpha);
 #else
     out_color=vec4(
         inside_lens(red_blue_uv.xy) ? sky_radiance.r : 0.,

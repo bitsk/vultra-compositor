@@ -40,6 +40,7 @@ struct Options {
     desktop: PathBuf,
     xcb: bool,
     atw: bool,
+    ffr: bool,
     replay: Option<PathBuf>,
     validation: bool,
     openxr: bool,
@@ -57,6 +58,7 @@ impl Options {
         let mut desktop = None;
         let mut xcb = false;
         let mut atw = false;
+        let mut ffr = true;
         let mut replay = false;
         let mut validation = false;
         let mut openxr = false;
@@ -82,6 +84,11 @@ impl Options {
                     }
                 }
                 "--atw" => atw = true,
+                "--ffr" => ffr = match value()?.as_str() {
+                    "auto" => true,
+                    "off" => false,
+                    other => bail!("unknown fixed foveation mode {other}"),
+                },
                 "--debug-replay" => replay = true,
                 "--validation" => validation = true,
                 "--openxr-clients" => openxr = true,
@@ -122,6 +129,7 @@ impl Options {
             replay,
             xcb,
             atw,
+            ffr,
             validation,
             openxr,
             frames,
@@ -187,7 +195,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
-    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw)?;
+    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw, o.ffr)?;
     if let Some(dir) = &o.replay {
         display.attach_replay(dir)?;
     }

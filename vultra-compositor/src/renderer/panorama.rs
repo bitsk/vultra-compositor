@@ -52,8 +52,8 @@ impl PanoramaTexture {
                     .address_mode_u(vk::SamplerAddressMode::REPEAT)
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .anisotropy_enable(image.gpu.anisotropy > 1.)
-                    .max_anisotropy(image.gpu.anisotropy)
+                    // Panorama shaders specify their LOD. No derivative-based
+                    // anisotropic footprint is required for these samples.
                     .max_lod((levels - 1) as f32),
                 None,
             )?
