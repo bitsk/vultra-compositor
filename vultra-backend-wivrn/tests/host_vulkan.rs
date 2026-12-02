@@ -478,6 +478,8 @@ fn continuous_va_stereo() -> Result<()> {
             decoded.stdout.len() == 320 * 240 * frames,
             "unexpected decoded frame count"
         );
+        let mut previous_frame: Option<&[u8]> = None;
+        let mut changes = [0; 2];
         for eye_frame in decoded.stdout.chunks_exact(320 * 240) {
             for eye in 0..2 {
                 let mut min = u8::MAX;
@@ -489,13 +491,27 @@ fn continuous_va_stereo() -> Result<()> {
                     }
                 }
                 ensure!(max - min > 20, "decoded eye is blank");
+                let span = 160 * eye..160 * (eye + 1);
+                if previous_frame.is_some_and(|previous| {
+                    previous
+                        .chunks_exact(320)
+                        .zip(eye_frame.chunks_exact(320))
+                        .any(|(a, b)| a[span.clone()] != b[span.clone()])
+                }) {
+                    changes[eye] += 1;
+                }
             }
+            previous_frame = Some(eye_frame);
         }
+        ensure!(
+            changes.iter().all(|&n| n > 0),
+            "moving stereo sequence is frozen"
+        );
         let errors = stats.errors.load(Relaxed);
         let warnings = stats.warnings.load(Relaxed);
         let delta = fd_count()? as isize - before as isize;
         eprintln!(
-            "VA_CONTINUOUS codec={extension} frames={frames} bytes={encoded_bytes} errors={errors} warnings={warnings} FD_DELTA={delta}"
+            "VA_CONTINUOUS codec={extension} frames={frames} bytes={encoded_bytes} changed_eye_pairs={changes:?} errors={errors} warnings={warnings} FD_DELTA={delta}"
         );
         ensure!(
             errors == 0 && warnings == 0 && delta == 0,
