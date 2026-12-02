@@ -86,7 +86,10 @@ pub(crate) fn inverse(
                 }
             }
             for i in 0..image.len() {
-                for j in [if i % DIM > 0 { i - 1 } else { i }, i.saturating_sub(DIM)] {
+                for j in [
+                    if i % DIM > 0 { i - 1 } else { i },
+                    if i >= DIM { i - DIM } else { i },
+                ] {
                     for c in 0..2 {
                         max_slope = f32::max(
                             max_slope,
@@ -98,4 +101,27 @@ pub(crate) fn inverse(
         }
     }
     Ok((table, max_slope))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Optics, inverse};
+
+    #[test]
+    fn identity_grid_bounds_only_adjacent_optical_displacements() {
+        let vertices = [[0., 0.], [0., 1.], [1., 0.], [1., 1.]]
+            .map(|[u, v]| [2. * u - 1., 2. * v - 1., u, v, u, v, u, v]);
+        let eye = Optics {
+            viewport: [0, 0, 100, 100],
+            rotation: [1., 0., 0., 1.],
+            tan_fov: [-1., 1., 1., -1.],
+            first_index: 0,
+            index_count: 4,
+        };
+        let (_, slope) = inverse(&vertices, &[0, 1, 2, 3], &[eye; 2]).unwrap();
+        assert!(
+            (1.0..1.01).contains(&slope),
+            "unexpected identity atlas slope {slope}"
+        );
+    }
 }
