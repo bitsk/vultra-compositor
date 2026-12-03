@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen15) unstable; urgency=medium
+
+  * Rebuild Direct with the updated spatial keyboard renderer.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 20:23:12 +0800
+
 xr-shell (0.3.28+lumen14) unstable; urgency=medium
 
   * Specialize full-field RGB sampling and isolate depth cycles on overlapping panes.
