@@ -160,7 +160,7 @@ fn check(code: i32, operation: &str) -> Result<()> {
 
 impl Display {
     pub fn open(xcb: bool, validate: bool, stats: Arc<ValidationStats>) -> Result<Rc<Self>> {
-        Self::open_with_atw(xcb, validate, stats, false, true)
+        Self::open_with_atw(xcb, validate, stats, false, true, false)
     }
     pub fn open_with_atw(
         xcb: bool,
@@ -168,6 +168,7 @@ impl Display {
         stats: Arc<ValidationStats>,
         atw: bool,
         ffr: bool,
+        realtime: bool,
     ) -> Result<Rc<Self>> {
         unsafe {
             let lib = Library::new("libvultra-direct.so")
@@ -201,7 +202,7 @@ impl Display {
             let mut info = MaybeUninit::uninit();
             check(
                 open(
-                    u32::from(xcb) | (u32::from(atw) << 1) | (u32::from(!ffr) << 2),
+                    u32::from(xcb) | (u32::from(atw) << 1) | (u32::from(!ffr) << 2) | (u32::from(realtime) << 3),
                     if validate { &debug } else { ptr::null() },
                     &mut handle,
                     info.as_mut_ptr(),

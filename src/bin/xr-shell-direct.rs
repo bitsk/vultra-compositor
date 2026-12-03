@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use hyperspace_scene::backend::{CompositorBackend, Scene, Sky};
 use hyperspace_wm::desktop::Desktop;
 use std::{
-    io::ErrorKind,
     path::PathBuf,
     sync::{
         Arc,
@@ -97,6 +96,7 @@ impl Options {
                     ensure!(n > 0, "frame limit must be positive");
                     frames = Some(n);
                 }
+                "--fifo" => fifo = Some(50),
                 "--fifo-priority" => fifo = Some(value()?.parse()?),
                 "--single-window" => single_window = true,
                 "--clear-background" => clear_background = true,
@@ -177,18 +177,24 @@ fn set_scheduler(fifo: Option<i32>) -> Result<()> {
     // Drivers and signal handling start on normal scheduling. Reset-on-fork also
     // keeps any workers created during rendering out of the real-time class.
     if let Some(priority) = fifo {
-        let param = libc::sched_param {
-            sched_priority: priority,
-        };
+        // libc exposes the size-48 version of Linux sched_attr.
+        #[repr(C)]
+        struct ClampAttr {
+            base: libc::sched_attr,
+            min: u32,
+            max: u32,
+        }
+        let mut attr: ClampAttr = unsafe { std::mem::zeroed() };
+        attr.base.size = std::mem::size_of::<ClampAttr>() as u32;
+        attr.base.sched_policy = libc::SCHED_FIFO as u32;
+        attr.base.sched_flags = (libc::SCHED_FLAG_RESET_ON_FORK | libc::SCHED_FLAG_UTIL_CLAMP_MIN) as u64;
+        attr.base.sched_priority = priority.try_into().context("negative FIFO priority")?;
+        attr.min = 512;
         if unsafe {
-            libc::sched_setscheduler(0, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK, &param)
+            libc::syscall(libc::SYS_sched_setattr, 0, &attr, 0)
         } < 0
         {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != ErrorKind::PermissionDenied {
-                return Err(e).context("set compositor scheduling policy");
-            }
-            eprintln!("DIRECT_SCHED requested=FIFO granted=false reason={e}");
+            return Err(std::io::Error::last_os_error()).context("set compositor scheduling policy");
         } else {
             eprintln!(
                 "DIRECT_SCHED requested=FIFO granted=true priority={priority} tid={}",
@@ -203,7 +209,10 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
-    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw, o.ffr)?;
+    if o.fifo.is_some() && unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("clear ambient capabilities before spawning workers");
+    }
+    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw, o.ffr, o.fifo.is_some())?;
     if let Some(dir) = &o.replay {
         display.attach_replay(dir)?;
     }
