@@ -116,6 +116,7 @@ fn produce(
     let half = fov[0] * 0.5;
     d.observe_view_bounds([-half, half])?;
     d.set_ui_anchor(Some([0.; 3]));
+    let mut hid=(!o.xcb && o.replay.is_none()).then(host_input::bluetooth::Seat::open).transpose()?;
     let mut physical = physical_select::Seat::default();
     let mut replay = o
         .replay
@@ -176,6 +177,7 @@ fn produce(
         } else {
             d.invalidate_horizon_head();
         }
+        if let Some(hid)=&mut hid {hid.poll(&mut d,fb.head)?;}
         let replay_hands = if let Some(seat) = &mut replay {
             seat.poll(&mut d, dt)?
         } else {
@@ -199,6 +201,7 @@ fn produce(
         {
             snapshot.push(reticle);
         }
+        if let Some(cursor)=hid.as_ref().zip(fb.head).and_then(|(s,p)|s.reticle(&d,p)){snapshot.push(cursor);}
         let (sky, generated) = match d.aether_theme() {
             Some(AetherTheme::Generated { block, .. }) => (Sky::Clear, Some(*block)),
             Some(AetherTheme::Official { id }) => (

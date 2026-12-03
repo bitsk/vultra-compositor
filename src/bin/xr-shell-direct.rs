@@ -288,6 +288,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         d.set_xr_focus(true);
     }
     d.set_ui_anchor(Some([0.; 3]));
+    let mut hid=(!o.xcb && o.replay.is_none()).then(host_input::bluetooth::Seat::open).transpose()?;
     let mut physical = physical_select::Seat::default();
     let mut home = physical_select::Home::default();
     let mut last = Instant::now();
@@ -313,6 +314,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             } else {
                 d.invalidate_horizon_head();
             }
+            if let Some(hid)=&mut hid {hid.poll(&mut d,backend.last_head)?;}
             if let Some(host) = &mut host {
                 host.poll(&mut d, backend.last_head, host_fov)?;
             } else {
@@ -332,6 +334,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             {
                 geometry.push(reticle);
             }
+            if let Some(cursor)=hid.as_ref().zip(backend.last_head).and_then(|(s,p)|s.reticle(&d,p)){geometry.push(cursor);}
             let (sky, generated) = match d.aether_theme() {
                 Some(AetherTheme::Generated { block, .. }) => (Sky::Clear, Some(*block)),
                 Some(AetherTheme::Official { id }) => (

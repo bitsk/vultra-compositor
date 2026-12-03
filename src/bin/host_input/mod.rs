@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Input owned by the explicitly selected XCB compositor window.
+pub mod bluetooth;
 use anyhow::{Result, bail, ensure};
 use hyperspace_scene::{
     Geometry, SurfaceSource,
@@ -347,6 +348,11 @@ impl HostInput {
             return None;
         }
         let direction = self.ray(origin, orientation);
+        Some(pointer_geometry(desktop,origin,direction))
+    }
+}
+
+fn pointer_geometry(desktop:&Desktop, origin:[f32;3], direction:[f32;3])->Geometry {
         let hit = desktop.ray_feedback(origin, direction, SOURCE);
         let (point, normal, distance) = hit.map_or_else(
             || {
@@ -366,7 +372,7 @@ impl HostInput {
         );
         let rotation = user_facing(point, add(point, normal));
         let diameter = 0.005 * distance;
-        Some(Geometry {
+        Geometry {
             source: SurfaceSource::AnalyticGlass,
             id: SOURCE.into(),
             frame: Frame::new(point, [diameter; 2], [32.; 2], rotation),
@@ -379,8 +385,7 @@ impl HostInput {
             layer: 0.,
             tint: [1.; 4],
             controls: [0.; 4],
-        })
-    }
+        }
 }
 
 fn linux_button(button: u8) -> Option<u32> {
