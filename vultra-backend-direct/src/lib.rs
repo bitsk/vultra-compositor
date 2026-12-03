@@ -120,6 +120,11 @@ impl Graphics {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
+                .binding(12)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
@@ -445,7 +450,7 @@ impl Slot {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (2 * capacity * usize::from(graphics.atw)
+                descriptor_count: (capacity + 2 * capacity * usize::from(graphics.atw)
                     + capacity
                         * if graphics.depth_sampler == vk::Sampler::null() {
                             2
@@ -918,6 +923,7 @@ impl DirectRenderer {
                                 set,
                                 binding,
                                 Texture {
+                                    chroma: None,
                                     view: if d == vk::ImageView::null() { first } else { d },
                                     sampler: self.graphics.depth_sampler,
                                 },
@@ -928,6 +934,7 @@ impl DirectRenderer {
                                 set,
                                 3,
                                 Texture {
+                                    chroma: None,
                                     view: first,
                                     sampler: self.graphics.projection_sampler,
                                 },
@@ -938,6 +945,7 @@ impl DirectRenderer {
                                 set,
                                 1,
                                 Texture {
+                                    chroma: None,
                                     view: frame.views[eye_index][i - n].0,
                                     sampler: self.graphics.projection_sampler,
                                 },
@@ -957,6 +965,9 @@ impl DirectRenderer {
                     let texture = surface.texture;
                     if let Some(t) = texture {
                         bind(set, 1, t);
+                        // The shader declares both combined samplers. RGB draws never
+                        // sample binding 12 but still require a valid descriptor.
+                        bind(set, 12, Texture { view: t.chroma.unwrap_or(t.view), ..t });
                     }
                     let group = if p != 0 {
                         if ranked { 7 } else { 11 }

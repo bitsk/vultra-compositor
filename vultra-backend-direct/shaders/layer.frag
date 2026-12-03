@@ -30,6 +30,7 @@ layout(location=0,index=1) out vec4 opacity;
 layout(constant_id=0) const bool OUTPUT_COVERAGE = false;
 #ifdef TEXTURE_INPUT
 layout(set=0,binding=1) uniform sampler2D source;
+#include "window_sample.glsl"
 #endif
 #ifdef PROJECTION_DRAW
 layout(location=6) in vec3 red_projected;
@@ -87,7 +88,7 @@ vec2 texture_channel(int c, Shape s, int flags, vec2 uv, vec2 du, vec2 dv) {
 #if !defined(WINDOW_BACKDROP) && !defined(FUSED_PROJECTION)
     if (clear_footprint(s, uv, du, dv)) return vec2(0.);
 #endif
-    vec4 texel = textureGrad(source, uv, du, dv);
+    vec4 texel = window_sample(uv, du, dv, flags);
     float a = (flags & 2) != 0 ? 1. : texel.a;
     return vec2(premult_channel(texel[c], a, flags) * s.tint[c], a) * s.tint.a;
 }

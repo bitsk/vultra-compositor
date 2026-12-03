@@ -118,6 +118,7 @@ fn coincident_colour_sources_keep_front_coverage_and_distinct_underlay() {
     let mut front = island(0.)[0];
     front.frame = Frame::new([0., 0., -1.], [1., 1.], [64., 64.], [0.; 3]);
     front.texture = Some(Texture {
+        chroma: None,
         view: vk::ImageView::from_raw(1),
         sampler: vk::Sampler::from_raw(3),
     });
@@ -129,6 +130,7 @@ fn coincident_colour_sources_keep_front_coverage_and_distinct_underlay() {
     front.coverage.update([64, 64], &pixels, &[[0, 0, 64, 64]]);
     let back = Surface {
         texture: Some(Texture {
+            chroma: None,
             view: vk::ImageView::from_raw(2),
             sampler: vk::Sampler::from_raw(3),
         }),
@@ -328,6 +330,7 @@ fn export_island_readback_scenes() -> anyhow::Result<()> {
             let window = |frame, descriptor| Surface {
                 frame,
                 texture: Some(Texture {
+                    chroma: None,
                     view: vk::ImageView::from_raw(descriptor),
                     sampler: vk::Sampler::from_raw(1),
                 }),
@@ -498,7 +501,7 @@ fn stereo_culling_requires_filtered_occlusion_of_every_rgb_ray() {
         let mut front=island(0.)[0];
         front.island=None;
         front.frame=Frame::new([0.,0.,-1.],[1.75,1.75],[1400.,1400.],[0.;3]);
-        front.texture=Some(Texture{view:vk::ImageView::null(),sampler:vk::Sampler::null()});
+        front.texture=Some(Texture{chroma:None,view:vk::ImageView::null(),sampler:vk::Sampler::null()});
         front.coverage.solid =[0x7e7e7e00,0x007e7e7e];
         front.coverage.texel_uv = 1./1400.;
         let mut back=front;
@@ -572,6 +575,7 @@ fn export_gtk_optical_occlusion() {
         surface.corner_radius_px = s[14];
         surface.glass_edge = true;
         surface.texture = Some(Texture {
+            chroma: None,
             view: vk::ImageView::null(),
             sampler: vk::Sampler::null(),
         });

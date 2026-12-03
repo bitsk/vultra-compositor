@@ -57,6 +57,7 @@ impl Eye {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Texture {
+    pub chroma: Option<vk::ImageView>,
     pub view: vk::ImageView,
     /// Anisotropic sampler prepared by the owner of this shader-readable source.
     pub sampler: vk::Sampler,
@@ -304,6 +305,7 @@ impl Scene {
                 material: [
                     index,
                     (u32::from(s.glass_edge)
+                        | if s.texture.is_some_and(|t| t.chroma.is_some()) { 8 } else { 0 }
                         | match s.coverage.encoding {
                             SampleEncoding::LinearPremultiplied => 0,
                             SampleEncoding::Opaque => 2,

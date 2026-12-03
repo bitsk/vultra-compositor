@@ -380,6 +380,7 @@ impl OpticalAtlas {
     }
     pub fn texture(&self, view: vk::ImageView) -> Texture {
         Texture {
+            chroma: None,
             view,
             sampler: self.sampler,
         }

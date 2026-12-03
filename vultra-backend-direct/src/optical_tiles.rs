@@ -1262,6 +1262,7 @@ mod order_tests {
         };
         let mut window = surface([0., 0., -1.], 0., 0.);
         window.texture = Some(crate::Texture {
+            chroma: None,
             view: vk::ImageView::null(),
             sampler: vk::Sampler::null(),
         });

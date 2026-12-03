@@ -14,6 +14,8 @@ const ARGB: u32 = u32::from_le_bytes(*b"AR24");
 const ABGR: u32 = u32::from_le_bytes(*b"AB24");
 const XRGB: u32 = u32::from_le_bytes(*b"XR24");
 const XBGR: u32 = u32::from_le_bytes(*b"XB24");
+const NV12: u32 = u32::from_le_bytes(*b"NV12");
+const PLANE_FORMATS: [vk::Format; 2] = [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
 const QCOM_COMPRESSED: u64 = (5u64 << 56) | 1;
 const DMA: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 /// Select the transparent image view consumed by the graphics pipeline.
@@ -27,6 +29,7 @@ pub enum AlphaView {
 impl AlphaView {
     fn format(self, fourcc: u32) -> vk::Format {
         match (fourcc, self) {
+            (NV12, _) => vk::Format::G8_B8R8_2PLANE_420_UNORM,
             (ARGB, Self::Unorm) => vk::Format::B8G8R8A8_UNORM,
             (ABGR, Self::Unorm) => vk::Format::R8G8B8A8_UNORM,
             (ARGB | XRGB, _) => vk::Format::B8G8R8A8_SRGB,
@@ -64,6 +67,7 @@ pub(super) struct Image {
     pub(super) handle: vk::Image,
     memories: Vec<vk::DeviceMemory>,
     pub(super) view: vk::ImageView,
+    chroma: vk::ImageView,
     opaque: bool,
     pub(super) size: vk::Extent2D,
     descriptor_pool: vk::DescriptorPool,
@@ -74,6 +78,7 @@ impl Drop for Image {
         unsafe {
             let d = &self.gpu.device;
             d.destroy_descriptor_pool(self.descriptor_pool, None);
+            d.destroy_image_view(self.chroma, None);
             d.destroy_image_view(self.view, None);
             d.destroy_image(self.handle, None);
             for memory in self.memories.drain(..) {
@@ -90,7 +95,8 @@ impl Image {
             gpu: Rc::clone(gpu),
             memories: Vec::new(),
             view: vk::ImageView::null(),
-            opaque: matches!(fourcc, XRGB | XBGR),
+            chroma: vk::ImageView::null(),
+            opaque: matches!(fourcc, NV12 | XRGB | XBGR),
             size: vk::Extent2D {
                 width: info.extent.width,
                 height: info.extent.height,
@@ -119,6 +125,12 @@ impl Image {
                 .planes
                 .iter()
                 .any(|p| p.fd_index != image.planes[0].fd_index);
+            let nv12 = image.fourcc == NV12;
+            if nv12 {
+                ensure!(!disjoint && image.modifier == 0 && image.planes.len() == 2
+                    && image.width % 2 == 0 && image.height % 2 == 0,
+                    "NV12 requires even dimensions and one linear two-plane allocation");
+            }
             let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
                 .drm_format_modifier(image.modifier)
                 .plane_layouts(&layouts);
@@ -131,14 +143,13 @@ impl Image {
             if disjoint && !supports(&gpu, format, image.modifier, flags)? {
                 anyhow::bail!("Vulkan cannot bind this DRM modifier to separate plane allocations");
             }
-            let mut imported = Self::new(
-                gpu,
-                &info(image.width, image.height, format)
-                    .flags(flags)
-                    .push_next(&mut modifier)
-                    .push_next(&mut ext),
-                image.fourcc,
-            )?;
+            let mut views = vk::ImageFormatListCreateInfo::default().view_formats(&PLANE_FORMATS);
+            let mut create = info(image.width, image.height, format).flags(flags)
+                .push_next(&mut modifier).push_next(&mut ext);
+            if nv12 {
+                create = create.flags(vk::ImageCreateFlags::MUTABLE_FORMAT).push_next(&mut views);
+            }
+            let mut imported = Self::new(gpu, &create, image.fourcc)?;
             let loader = ash::khr::external_memory_fd::Device::new(&gpu.instance, &gpu.device);
             let count = if disjoint { image.planes.len() } else { 1 };
             let mut bind_planes: Vec<_> = (0..count)
@@ -198,6 +209,17 @@ impl Image {
             gpu.device
                 .bind_image_memory2(&binds)
                 .context("bind imported DMA-BUF planes")?;
+            if nv12 {
+                let plane_view = |aspect, format| gpu.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(imported.handle)
+                        .view_type(vk::ImageViewType::TYPE_2D).format(format)
+                        .subresource_range(colour_range().aspect_mask(aspect)), None);
+                imported.view = plane_view(vk::ImageAspectFlags::PLANE_0, PLANE_FORMATS[0])
+                    .context("create NV12 luma view")?;
+                imported.chroma = plane_view(vk::ImageAspectFlags::PLANE_1, PLANE_FORMATS[1])
+                    .context("create NV12 chroma view")?;
+                return Ok(imported);
+            }
             imported.view = gpu
                 .device
                 .create_image_view(
@@ -256,7 +278,7 @@ fn supports(
         let mut tiling = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
             .drm_format_modifier(modifier)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(format)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
@@ -264,6 +286,10 @@ fn supports(
             .flags(flags)
             .push_next(&mut tiling)
             .push_next(&mut external);
+        let mut views = vk::ImageFormatListCreateInfo::default().view_formats(&PLANE_FORMATS);
+        if flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+            query = query.push_next(&mut views);
+        }
         let mut props = vk::ExternalImageFormatProperties::default();
         let mut output = vk::ImageFormatProperties2::default().push_next(&mut props);
         match gpu.instance.get_physical_device_image_format_properties2(
@@ -292,13 +318,13 @@ fn probe(gpu: &Rc<Gpu>, f: DmabufFormat, alpha_view: AlphaView) -> Result<()> {
         let mut modifier =
             vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
-        let mut source = Image::new(
-            gpu,
-            &info(64, 64, alpha_view.format(f.fourcc))
-                .push_next(&mut external)
-                .push_next(&mut modifier),
-            f.fourcc,
-        )?;
+        let mut views = vk::ImageFormatListCreateInfo::default().view_formats(&PLANE_FORMATS);
+        let mut create = info(64, 64, alpha_view.format(f.fourcc))
+            .push_next(&mut external).push_next(&mut modifier);
+        if f.fourcc == NV12 {
+            create = create.flags(vk::ImageCreateFlags::MUTABLE_FORMAT).push_next(&mut views);
+        }
+        let mut source = Image::new(gpu, &create, f.fourcc)?;
         let req = gpu.device.get_image_memory_requirements(source.handle);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(source.handle);
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMA);
@@ -351,6 +377,7 @@ fn probe(gpu: &Rc<Gpu>, f: DmabufFormat, alpha_view: AlphaView) -> Result<()> {
 pub(super) fn discover(
     gpu: &Rc<Gpu>,
     alpha_view: AlphaView,
+    nv12: bool,
 ) -> Result<Option<(DmabufFeedback, Rc<File>)>> {
     unsafe {
         if !gpu.external_images {
@@ -395,7 +422,7 @@ pub(super) fn discover(
             return Ok(None);
         }
         let mut formats = Vec::new();
-        for fourcc in [ARGB, ABGR, XRGB, XBGR] {
+        for fourcc in [ARGB, ABGR, XRGB, XBGR].into_iter().chain(nv12.then_some(NV12)) {
             let format = alpha_view.format(fourcc);
             let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
             gpu.instance.get_physical_device_format_properties2(
@@ -414,6 +441,12 @@ pub(super) fn discover(
                 &mut vk::FormatProperties2::default().push_next(&mut list),
             );
             for m in mods {
+                let flags = if fourcc == NV12 {
+                    if m.drm_format_modifier != 0 || m.drm_format_modifier_plane_count != 2 { continue; }
+                    vk::ImageCreateFlags::MUTABLE_FORMAT
+                } else {
+                    vk::ImageCreateFlags::empty()
+                };
                 if ![0, QCOM_COMPRESSED].contains(&m.drm_format_modifier)
                     || !m.drm_format_modifier_tiling_features.contains(
                         vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
@@ -423,7 +456,7 @@ pub(super) fn discover(
                         gpu,
                         format,
                         m.drm_format_modifier,
-                        vk::ImageCreateFlags::empty(),
+                        flags,
                     )?
                 {
                     continue;
@@ -534,12 +567,16 @@ impl SampledDmabuf {
     pub fn opaque(&self) -> bool {
         self.0.opaque
     }
+    pub fn chroma(&self) -> Option<vk::ImageView> {
+        (self.0.chroma != vk::ImageView::null()).then_some(self.0.chroma)
+    }
     pub fn view(&self) -> vk::ImageView {
         self.0.view
     }
 }
 
 pub struct DmabufStream {
+    nv12: bool,
     alpha_view: AlphaView,
     gpu: Rc<Gpu>,
     drm_node: Option<Rc<File>>,
@@ -548,8 +585,9 @@ pub struct DmabufStream {
 }
 
 impl DmabufStream {
-    pub fn new(gpu: Rc<Gpu>, alpha_view: AlphaView) -> Self {
+    pub fn new(gpu: Rc<Gpu>, alpha_view: AlphaView, nv12: bool) -> Self {
         Self {
+            nv12,
             alpha_view,
             gpu,
             drm_node: None,
@@ -566,7 +604,7 @@ impl DmabufStream {
     }
 
     pub fn discover_dmabuf(&mut self) -> Result<Option<DmabufFeedback>> {
-        let Some((feedback, node)) = discover(&self.gpu, self.alpha_view)? else {
+        let Some((feedback, node)) = discover(&self.gpu, self.alpha_view, self.nv12)? else {
             return Ok(None);
         };
         self.drm_node = Some(node);

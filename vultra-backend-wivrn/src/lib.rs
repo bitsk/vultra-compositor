@@ -355,7 +355,7 @@ impl<E: Encoder> Backend<E> {
             eye_rects: [[0, 0, width, height], [width, 0, width, height]],
             sampled: Vec::new(),
             panels: PanelImages::new(Rc::clone(&gpu)),
-            streams: DmabufStream::new(gpu, AlphaView::Unorm),
+            streams: DmabufStream::new(gpu, AlphaView::Unorm, false),
             image_states: [ImageState::Initial, ImageState::Initial],
         })
     }
@@ -427,6 +427,7 @@ impl<E: Encoder> Backend<E> {
                 effect: SurfaceEffect::deixis(&item.id, target, frame_time_ns),
                 tint: if view.is_some() { [1.; 4] } else { item.tint },
                 texture: view.map(|view| Texture {
+                    chroma: None,
                     view,
                     sampler: self.queue.sampler,
                 }),
@@ -470,6 +471,7 @@ impl<E: Encoder> CompositorBackend for Backend<E> {
                 .context("WiVRn panorama has no source image")?;
             Some(Panorama {
                 texture: Texture {
+                    chroma: None,
                     view: panorama.view(),
                     sampler: panorama.sampler(),
                 },

@@ -149,6 +149,7 @@ impl Camera {
         Ok(Some(StereoCamera {
             dim: unsafe { (self.dim)(self.handle.as_ptr()) },
             texture: Texture {
+                chroma: None,
                 view: vk::ImageView::from_raw(frame.view),
                 sampler: vk::Sampler::from_raw(frame.sampler),
             },
@@ -192,6 +193,7 @@ mod tests {
         let camera = StereoCamera {
             dim: false,
             texture: Texture {
+                chroma: None,
                 view: vk::ImageView::null(),
                 sampler: vk::Sampler::null(),
             },

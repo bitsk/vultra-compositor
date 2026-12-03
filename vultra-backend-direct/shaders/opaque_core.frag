@@ -11,6 +11,7 @@ layout(location=0) in vec3 red_plane;
 layout(location=1) in vec3 green_plane;
 layout(location=2) in vec3 blue_plane;
 layout(set=0,binding=1) uniform sampler2D source;
+#include "window_sample.glsl"
 layout(location=0) out vec4 colour;
 
 float sample_core(int c,vec3 plane,vec3 dx,vec3 dy) {
@@ -29,10 +30,10 @@ float sample_core(int c,vec3 plane,vec3 dx,vec3 dy) {
     vec3 hy=t*dy+plane*(-t*dot(normal,dy)/denom);
     vec2 du=vec2(dot(hx,right)/s.right_width.w,dot(hx,down)/s.down_height.w);
     vec2 dv=vec2(dot(hy,right)/s.right_width.w,dot(hy,down)/s.down_height.w);
-    float value=textureGrad(source,uv,du,dv)[c];
+    float value=window_sample(uv,du,dv,int(s.material.y))[c];
 #else
     vec2 uv=plane.xy/plane.z;
-    float value=textureGrad(source,uv,(dx.xy-uv*dx.z)/plane.z,(dy.xy-uv*dy.z)/plane.z)[c];
+    float value=window_sample(uv,(dx.xy-uv*dx.z)/plane.z,(dy.xy-uv*dy.z)/plane.z,int(scene.shapes[eye.draw.x].material.y))[c];
 #endif
     return premult_channel(value,1.,int(scene.shapes[eye.draw.x].material.y));
 }

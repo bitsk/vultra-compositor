@@ -114,7 +114,7 @@ impl Backend {
         host_keyboard_pointer: bool,
     ) -> Result<Self> {
         let gpu = display.gpu()?;
-        let streams = DmabufStream::new(Rc::clone(&gpu), AlphaView::Unorm);
+        let streams = DmabufStream::new(Rc::clone(&gpu), AlphaView::Unorm, true);
         let (vertices, indices) = display.mesh();
         let renderer = DirectRenderer::new(
             Rc::clone(&gpu),
@@ -369,12 +369,14 @@ impl Backend {
             .retain(|id, _| geometry.iter().any(|g| g.id == *id && bare_glass(g)));
         let mut surfaces = Vec::new();
         for g in geometry {
+            let mut chroma = None;
             let (view, coverage) = match &g.source {
                 SurfaceSource::ShadowMask => continue,
                 SurfaceSource::AnalyticGlass => (None, Default::default()),
                 SurfaceSource::ImportedBuffer(id) => {
                     let sample = self.streams.sample(id)?;
                     let view = sample.view();
+                    chroma = sample.chroma();
                     let coverage = hyperspace_scene::coverage::AlphaCoverage {
                         solid: sample.opaque_cells(),
                         texel_uv: sample.texel_uv(),
@@ -430,6 +432,7 @@ impl Backend {
                 effect: SurfaceEffect::deixis(&g.id, target, frame_time_ns),
                 tint: if view.is_some() { [1.; 4] } else { g.tint },
                 texture: view.map(|view| Texture {
+                    chroma,
                     view,
                     sampler: self.sampler.handle,
                 }),
@@ -573,6 +576,7 @@ impl Backend {
             let p = self.panoramas[slot].as_ref().filter(|_| blend > 0.)?;
             Some(Panorama {
                 texture: Texture {
+                    chroma: None,
                     view: p.view(),
                     sampler: p.sampler(),
                 },
@@ -684,6 +688,7 @@ impl Backend {
             .as_mut()
             .zip(scan.as_ref())
             .and_then(|(atw, scan)| atw.mature(scan));
+        let video = surfaces.iter().any(|s| s.texture.is_some_and(|t| t.chroma.is_some()));
         let focus = scene
             .surfaces
             .iter()
@@ -693,7 +698,7 @@ impl Backend {
                 g.id.strip_prefix("window:") == self.focus_id.as_deref() && self.focus_id.is_some()
             })
             .map(|(_, s)| *s)
-            .filter(|s| s.texture.is_some() && s.frame.curve == 0.);
+            .filter(|s| s.texture.is_some_and(|t| t.chroma.is_none()) && s.frame.curve == 0.);
         let mut identity = std::collections::hash_map::DefaultHasher::new();
         self.focus_id.hash(&mut identity);
         let focus_key = identity.finish();
@@ -758,7 +763,7 @@ impl Backend {
             let native_readback = self.job.is_none() && capture_request.as_deref()
                 .is_some_and(|request| request.split_whitespace().next() == Some("scene"));
             let reuse = mature.filter(|(old, _)| {
-                !native_readback && old.focus_key == focus_key
+                !video && !native_readback && old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
                     && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
@@ -786,7 +791,7 @@ impl Backend {
                 same_history(&old) && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
                     && crate::atw::within_turn(&old.poses, &poses)
             });
-            copy_native_history = self.atw.is_some() && reuse.is_none()
+            copy_native_history = !video && self.atw.is_some() && reuse.is_none()
                 && !recent_history && !probing_with_history;
             let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {

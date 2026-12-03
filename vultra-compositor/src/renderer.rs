@@ -244,7 +244,7 @@ impl Renderer {
             retire_mono_ns: [0; 3],
             draw_spans: std::cell::RefCell::new(Vec::with_capacity(25)),
             panel_indices: panel_indices(gpu.clone())?,
-            dmabufs: DmabufStream::new(Rc::clone(&gpu), AlphaView::Srgb),
+            dmabufs: DmabufStream::new(Rc::clone(&gpu), AlphaView::Srgb, false),
             gpu,
             eyes: Vec::new(),
             format,
