@@ -14,7 +14,7 @@ layout(set=0,binding=1) uniform sampler2D source;
 #include "window_sample.glsl"
 layout(location=0) out vec4 colour;
 
-float sample_core(int c,vec3 plane,vec3 dx,vec3 dy) {
+Footprint core_footprint(vec3 plane,vec3 dx,vec3 dy) {
 #ifdef GENERIC_UV
     // Preserve the generic flat hit's operation order and tangent-plane
     // derivatives to keep anisotropic GTK glyph samples in the same texels.
@@ -30,18 +30,21 @@ float sample_core(int c,vec3 plane,vec3 dx,vec3 dy) {
     vec3 hy=t*dy+plane*(-t*dot(normal,dy)/denom);
     vec2 du=vec2(dot(hx,right)/s.right_width.w,dot(hx,down)/s.down_height.w);
     vec2 dv=vec2(dot(hy,right)/s.right_width.w,dot(hy,down)/s.down_height.w);
-    float value=window_sample(uv,du,dv,int(s.material.y))[c];
+    return Footprint(uv,du,dv);
 #else
     vec2 uv=plane.xy/plane.z;
-    float value=window_sample(uv,(dx.xy-uv*dx.z)/plane.z,(dy.xy-uv*dy.z)/plane.z,int(scene.shapes[eye.draw.x].material.y))[c];
+    return Footprint(uv,(dx.xy-uv*dx.z)/plane.z,(dy.xy-uv*dy.z)/plane.z);
 #endif
-    return premult_channel(value,1.,int(scene.shapes[eye.draw.x].material.y));
 }
 void main() {
     vec3 rx=dFdx(red_plane), ry=dFdy(red_plane), gx=dFdx(green_plane), gy=dFdy(green_plane), bx=dFdx(blue_plane), by=dFdy(blue_plane);
 #ifdef CONSTANT_COLOUR
     if (known_constant(eye.draw.x)) {colour=vec4(scene.constant_rgb[eye.draw.x].rgb,float(eye.draw.w!=0));return;}
 #endif
-    colour=vec4(vec3(sample_core(0,red_plane,rx,ry),sample_core(1,green_plane,gx,gy),sample_core(2,blue_plane,bx,by))
-                *scene.shapes[eye.draw.x].tint.rgb,float(eye.draw.w != 0));
+    Shape s=scene.shapes[eye.draw.x];
+    int flags=int(s.material.y);
+    vec3 value=opaque_window(core_footprint(red_plane,rx,ry),core_footprint(green_plane,gx,gy),
+                             core_footprint(blue_plane,bx,by),flags);
+    colour=vec4(vec3(premult_channel(value.r,1.,flags),premult_channel(value.g,1.,flags),
+                     premult_channel(value.b,1.,flags))*s.tint.rgb,float(eye.draw.w!=0));
 }

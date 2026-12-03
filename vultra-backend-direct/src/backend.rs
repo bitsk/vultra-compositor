@@ -62,6 +62,8 @@ pub struct Backend {
     focus_id: Option<String>,
     scene_ready: bool,
     last_native_latch: i64,
+    pub opaque_session: Option<u64>,
+    pub overlay_session: Option<u64>,
     revision: u64,
     gpu: Rc<Gpu>,
     profile: DeviceCapabilityProfile,
@@ -194,6 +196,8 @@ impl Backend {
             focus_id: None,
             scene_ready: true,
             last_native_latch: 0,
+            opaque_session: None,
+            overlay_session: None,
             revision: 0,
             camera,
             panoramas: [panorama, None, None],
@@ -545,8 +549,15 @@ impl Backend {
                 .update(f.cmd, slot, panels, |id| tile_ids.contains(id))?;
         }
         let now = Instant::now();
+        let session = self.display.opaque_session();
+        if self.opaque_session != session {
+            if let Some(atw) = &mut self.atw { atw.invalidate(); }
+            self.opaque_session = session;
+        }
+        let immersive = session.is_some();
+        let pure = immersive && self.overlay_session != session;
         let target = scene.companion.and_then(CompanionScene::deictic_target);
-        let mut surfaces = self.surfaces(scene.surfaces, now, slot, target, f.predicted_ns)?;
+        let mut surfaces = self.surfaces(if pure { &[] } else {scene.surfaces}, now, slot, target, f.predicted_ns)?;
         if self.next != next_theme {
             self.previous = self
                 .previous
@@ -572,7 +583,8 @@ impl Backend {
             theme.sky = [[0.; 4]; 3];
             self.pano_from = None;
         }
-        let panorama = self.panorama_at(now).and_then(|(slot, blend)| {
+        if immersive { theme.sky = [[0.; 4]; 3]; }
+        let panorama = self.panorama_at(now).filter(|_| !immersive).and_then(|(slot, blend)| {
             let p = self.panoramas[slot].as_ref().filter(|_| blend > 0.)?;
             Some(Panorama {
                 texture: Texture {
@@ -584,8 +596,11 @@ impl Backend {
                 blend,
             })
         });
-        let camera_selected = scene.theme == Sky::Lingtou;
-        let camera = if let Some(job) = &self.job {
+        let camera_selected = !immersive && scene.theme == Sky::Lingtou;
+        let camera = if immersive {
+            if let Some(source) = &self.camera { source.set_visible(false); }
+            None
+        } else if let Some(job) = &self.job {
             job.camera
         } else if let Some(source) = &self.camera {
             source.set_visible(camera_selected);
@@ -633,9 +648,21 @@ impl Backend {
         };
         let begin = |overwrite| begin_area(overwrite, panel);
         let (mut flags, poses) = self.display.latch()?;
+        let mut latch_ns = timeline::now();
+        let projections = if poses.is_some() {
+            self.display.projections()?
+        } else {
+            None
+        };
+        if let Some(projections) = &projections {
+            eprintln!(
+                "DIRECT_OPENXR frame_id={} projection_layers={}",
+                f.id, projections.count
+            );
+        }
         let mut scan_poses = poses;
         let read_hands = || std::array::from_fn(|side| {
-            if poses.is_none() || self.controllers.is_none() || self.controller_visuals == 0 { return None; }
+            if pure || poses.is_none() || self.controllers.is_none() || self.controller_visuals == 0 { return None; }
             if self.display.isolated_replay() {
                 let now = timeline::now() as u64;
                 self.replay_visuals[side].filter(|r| r.received_ns <= now && now <= r.expires_ns)
@@ -644,7 +671,6 @@ impl Backend {
             }
         });
         let mut hands: [Option<super::ControllerRay>; 2] = read_hands();
-        let mut latch_ns = timeline::now();
         // The acquisition path checked freshness at decode. The scanout target
         // can be later, especially if the application missed a display period.
         let target_ns = u64::try_from(f.predicted_ns.max(latch_ns))?;
@@ -661,17 +687,6 @@ impl Backend {
             } else {
                 eprintln!("DIRECT_QSP1 frame_id={} fresh=0", f.id);
             }
-        }
-        let projections = if poses.is_some() {
-            self.display.projections()?
-        } else {
-            None
-        };
-        if let Some(projections) = &projections {
-            eprintln!(
-                "DIRECT_OPENXR frame_id={} projection_layers={}",
-                f.id, projections.count
-            );
         }
         let mut scan = self
             .atw
@@ -714,13 +729,13 @@ impl Backend {
             let eyes = self.eyes(poses);
             let companion = self
                 .renderer
-                .append_companion(scene.companion, &eyes, &mut surfaces);
+                .append_companion(scene.companion.filter(|_| !immersive), &eyes, &mut surfaces);
             let centre =
                 std::array::from_fn(|i| (poses[0].position[i] + poses[1].position[i]) * 0.5);
             self.last_head = Some((centre, poses[0].rotation));
             let physical = scan.as_ref().map_or(f.period_ns, |s| s.physical_period_ns);
             let full_cost = self.atw.as_ref().map_or(0, |a| a.last_scene_gpu_ns as i64);
-            let settled = !camera_selected
+            let settled = !video && !camera_selected
                 && projections.is_none()
                 && now.duration_since(self.changed) >= Duration::from_millis(600)
                 && now.duration_since(self.pano_changed) >= Duration::from_millis(600)
@@ -734,27 +749,16 @@ impl Backend {
                     && old.presentation.map(|p| (p.model, p.halo_progress))
                         == companion.map(|p| (p.model, p.halo_progress))
             });
-            // Refresh the estimate even when the focus remains in view. Its
-            // coverage, shader cost and GPU clock can all change during a
-            // turn. Only start a probe between complete immutable generations.
-            let focus_visible = focus.is_some_and(|s| eyes.iter().any(|eye| eye.visible(s.frame)));
-            // A near-budget desktop may recover before the next long probe:
-            // transient load and the GPU governor both change while warping.
-            let probe_after = if !focus_visible || full_cost <= physical + physical / 8 {
-                physical * 12
-            } else {
-                800_000_000
-            };
-            let refresh_estimate = self.job.is_none()
-                && self.scene_ready
-                && projections.is_none()
-                && !camera_selected
-                && mature.is_some_and(|(old, _)| !old.near(&poses, 0.10, 0.0003))
-                && latch_ns - self.last_native_latch >= probe_after;
+            // A full-frame probe goes on the display queue. Run it only after
+            // motion settles, at most once per second between completed jobs.
+            let refresh_estimate = self.job.is_none() && self.scene_ready
+                && projections.is_none() && !camera_selected
+                && mature.is_some_and(|(old, _)| old.near(&poses, 0.10, 0.0003))
+                && latch_ns - self.last_native_latch >= 1_000_000_000;
             // The scene worker owns UI changes, not head motion. Its latest
             // immutable scene can be drawn natively from fresh 6DoF eye poses
             // while the next UI tick is still running.
-            let fits = self.atw.as_ref().is_none_or(|a| a.native_fits(physical, projections.is_some() || camera_selected));
+            let fits = immersive || self.atw.as_ref().is_none_or(|a| a.native_fits(physical, projections.is_some() || camera_selected));
             let waiting_for_scene = !self.scene_ready && !fits;
             let produce = !refresh_estimate && self.job.is_none()
                 && self.scene_ready && !static_source && !fits;
@@ -763,12 +767,13 @@ impl Backend {
             let native_readback = self.job.is_none() && capture_request.as_deref()
                 .is_some_and(|request| request.split_whitespace().next() == Some("scene"));
             let reuse = mature.filter(|(old, _)| {
-                !video && !native_readback && old.focus_key == focus_key
+                !immersive && !native_readback && old.focus_key == focus_key
                     && old.focus == focus.map(|s| s.frame)
                     && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
                     && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
                     && crate::atw::within_turn(&old.poses, &poses)
-                    && (static_source || self.job.is_some() || waiting_for_scene || produce)
+                    && (!video || f.predicted_ns.saturating_sub(old.predicted) < 12 * physical)
+                    && !refresh_estimate && (static_source || self.job.is_some() || waiting_for_scene || produce)
             });
             reuse_fallback = reuse.is_none() && mature.is_some()
                 && (self.job.is_some() || waiting_for_scene || produce);
@@ -791,7 +796,7 @@ impl Backend {
                 same_history(&old) && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
                     && crate::atw::within_turn(&old.poses, &poses)
             });
-            copy_native_history = !video && self.atw.is_some() && reuse.is_none()
+            copy_native_history = !immersive && self.atw.is_some() && reuse.is_none()
                 && !recent_history && !probing_with_history;
             let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {
@@ -827,7 +832,7 @@ impl Backend {
                         count
                     };
                     let side = if eyes[0].panel_rotation[2] != 0. { extent.width } else { extent.height };
-                    let count = count.min(side);
+                    let count = if video { count.min(4) } else { count }.min(side);
                     let edges = projections.as_ref().map(|_| self.projection_budget.boundaries(count, side));
                     self.atw.as_mut().unwrap().reserve(old.frame);
                     self.job = Some(SceneJob {
@@ -1083,8 +1088,11 @@ impl Backend {
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
+            u8::from(immersive),
+            u8::from(immersive && !pure),
+            u8::from(video),
             f.image_index,
             f.predicted_ns,
             f.period_ns,

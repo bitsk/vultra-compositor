@@ -10,6 +10,11 @@ pub struct HomeHold {
 }
 
 impl HomeHold {
+    pub fn short_release(&self, sample: Option<(u64, bool)>, max_gap_ns: u64) -> bool {
+        let (Some(start), Some(last), Some((at, false))) = (self.since, self.last, sample) else { return false };
+        at >= last && at - last < max_gap_ns && at - start < 500_000_000
+    }
+
     pub fn held(&self) -> bool {
         self.since.is_some()
     }

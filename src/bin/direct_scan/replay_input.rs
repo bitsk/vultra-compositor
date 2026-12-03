@@ -104,7 +104,7 @@ impl Seat {
                 (true, true) => "drag",
                 (true, false) => "release",
             };
-            if h.menu && !old.menu {
+            if h.menu && !old.menu && !d.toggle_immersive_menu()? {
                 d.rehearse_gate()?;
             }
             if h.grip || old.grip {

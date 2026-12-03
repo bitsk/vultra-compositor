@@ -51,6 +51,7 @@ pub(super) struct Seat {
 pub(super) struct Home {
     holds: [vultra_compositor::home_hold::HomeHold; 2],
     pending: u8,
+    short_menu: Option<u64>,
     pub(super) count: u64,
 }
 
@@ -65,12 +66,20 @@ impl Home {
         }
     }
 
+    pub(super) fn take_menu(&mut self, session: Option<u64>) -> bool {
+        self.short_menu.take().is_some_and(|id| Some(id) == session)
+    }
+
     pub(super) fn poll(
         &mut self,
         display: &Display,
         backend: &mut vultra_backend_direct::Backend,
     ) -> Result<bool> {
-        self.observe(std::array::from_fn(|hand| display.home_button(hand)));
+        let samples = std::array::from_fn(|hand| display.home_button(hand));
+        if self.holds.iter().zip(samples).any(|(h, sample)| h.short_release(sample, 100_000_000)) {
+            self.short_menu = backend.opaque_session;
+        }
+        self.observe(samples);
         if self.pending == 0 || !display.recenter() {
             return Ok(false);
         }
@@ -161,7 +170,7 @@ impl Seat {
                 let action = if summon {
                     pulse((side, 0.35, 20));
                     desktop.summon_agent()
-                } else { desktop.controller_back().map(|_| ()) };
+                } else if desktop.toggle_immersive_menu()? { Ok(()) } else { desktop.controller_back().map(|_| ()) };
                 if let Err(e) = action {
                     eprintln!("DIRECT_BACK_ERROR {e:#}");
                 }

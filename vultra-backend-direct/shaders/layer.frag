@@ -88,9 +88,9 @@ vec2 texture_channel(int c, Shape s, int flags, vec2 uv, vec2 du, vec2 dv) {
 #if !defined(WINDOW_BACKDROP) && !defined(FUSED_PROJECTION)
     if (clear_footprint(s, uv, du, dv)) return vec2(0.);
 #endif
-    vec4 texel = window_sample(uv, du, dv, flags);
-    float a = (flags & 2) != 0 ? 1. : texel.a;
-    return vec2(premult_channel(texel[c], a, flags) * s.tint[c], a) * s.tint.a;
+    vec2 texel = window_channel(c, Footprint(uv, du, dv), flags);
+    float a = (flags & 2) != 0 ? 1. : texel.y;
+    return vec2(premult_channel(texel.x, a, flags) * s.tint[c], a) * s.tint.a;
 }
 #endif
 
@@ -233,6 +233,19 @@ vec2 composite_channel(int c, vec3 plane, vec2 optical, vec3 dx, vec3 dy) {
 }
 #endif
 
+#if defined(WINDOW_BACKDROP) && !defined(FUSED_PROJECTION)
+// All three physical rays must land fully inside the rounded window before
+// using the opaque sampler. The ordinary path handles edges and optical masks.
+bool interior(vec3 plane, vec3 dx, vec3 dy, Shape s, out Footprint f) {
+    if (plane.z <= 1e-6) return false;
+    vec2 uv = plane.xy / plane.z;
+    f = Footprint(uv, (dx.xy-uv*dx.z)/plane.z, (dy.xy-uv*dy.z)/plane.z);
+    vec2 margin = (0.5-abs(uv-0.5))*s.pixels.xy - s.pixels.z;
+    float footprint = max(dot(abs(f.dx),s.pixels.xy),dot(abs(f.dy),s.pixels.xy));
+    return min(margin.x, margin.y) > 0.5*max(footprint,1e-4);
+}
+#endif
+
 void main() {
 #ifdef WINDOW_BACKDROP
     // Take the gradients before branches on per-pixel lens or window coverage.
@@ -256,6 +269,19 @@ void main() {
     vec2 g=composite_channel(1,green_ray,green_uv,gx,gy);
     vec2 b=composite_channel(2,blue_ray,red_blue_uv.zw,bx,by);
 #else
+    Shape window = scene.shapes[0];
+    int flags = int(window.material.y);
+    Footprint rf, gf, bf;
+    if ((flags & 10) != 0 && window.tint.a == 1.
+        && inside_optical(red_blue_uv.xy) && inside_optical(green_uv) && inside_optical(red_blue_uv.zw)
+        && inside_bounds(0,red_blue_uv.xy) && inside_bounds(0,green_uv) && inside_bounds(0,red_blue_uv.zw)
+        && interior(red_ray,rx,ry,window,rf) && interior(green_ray,gx,gy,window,gf)
+        && interior(blue_ray,bx,by,window,bf)) {
+        vec3 rgb = opaque_window(rf,gf,bf,flags);
+        colour = vec4(vec3(premult_channel(rgb.r,1.,flags),premult_channel(rgb.g,1.,flags),
+                           premult_channel(rgb.b,1.,flags))*window.tint.rgb,float(eye.draw.w != 0));
+        return;
+    }
     vec2 r=component(0,red_ray,red_blue_uv.xy,rx,ry,vec4(0.));
     vec2 g=component(1,green_ray,green_uv,gx,gy,vec4(0.));
     vec2 b=component(2,blue_ray,red_blue_uv.zw,bx,by,vec4(0.));

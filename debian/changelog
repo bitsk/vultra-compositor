@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen13) unstable; urgency=medium
+
+  * Reduce large-window sampling cost and present opaque OpenXR sessions exclusively.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 17:09:01 +0800
+
 xr-shell (0.3.28+lumen12) unstable; urgency=medium
 
   * Reserve scanout time during head turns and cull offscreen focus draws.

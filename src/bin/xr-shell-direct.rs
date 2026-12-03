@@ -113,10 +113,18 @@ impl Options {
         let desktop: PathBuf = desktop.context("--desktop-socket is required")?;
         let replay = if replay {
             ensure!(
-                atw && !openxr && camera.is_none(),
+                atw && camera.is_none(),
                 "isolated replay requires ATW and virtual inputs"
             );
             let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("missing session runtime")?;
+            if openxr {
+                let runtime = std::path::Path::new(&runtime);
+                ensure!(runtime.ends_with("xr-isolated-runtime") &&
+                    std::env::var_os("A081_CONTROLLER_POSE_SOCKET").is_none() &&
+                    std::env::var_os("A081_QVR_TRACKING_SOCKET").as_deref() ==
+                        Some(runtime.join("xr-debug-replay").join("app-head.sock").as_os_str()),
+                    "isolated OpenXR requires a dedicated xr-isolated-runtime and head-only replay input");
+            }
             Some(xr_component_ipc::debug_replay::session_dir(
                 std::path::Path::new(&runtime),
                 &desktop,
@@ -293,6 +301,8 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             last = now;
             let recentered = !o.xcb && home.poll(&display, &mut backend)?;
             if recentered { physical.recenter(&mut d); }
+            d.set_opaque_session(backend.opaque_session);
+            if home.take_menu(backend.opaque_session) { d.toggle_immersive_menu()?; }
             d.tick()?;
             update_clients(&mut backend.streams, &mut d)?;
             let mut moved = d.animate(dt) || recentered;
@@ -336,6 +346,8 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 ),
                 None => (initial_sky, None),
             };
+            if let Some(session) = d.exit_session.take() { display.exit_session(session)?; }
+            backend.overlay_session = d.overlay_session();
             let scene = Scene {
                 surfaces: &geometry,
                 updated_panels: changed.map(|_| d.prepared_panels()),

@@ -20,6 +20,8 @@ struct PhysicalInput {
 }
 
 struct Feedback {
+    menu: bool,
+    opaque_session: Option<u64>,
     origin: u64,
     settled_aether: Option<u64>,
     dim_environment: Option<bool>,
@@ -35,6 +37,8 @@ struct Pixels {
     damage: Option<Vec<[u32; 4]>>,
 }
 struct Snapshot {
+    overlay_session: Option<u64>,
+    exit_session: Option<u64>,
     origin: u64,
     aether_revision: u64,
     visuals: u8,
@@ -158,6 +162,8 @@ fn produce(
         for (id, result) in fb.imports {
             d.dmabuf_import_result(&id, result)?;
         }
+        d.set_opaque_session(fb.opaque_session);
+        if fb.menu { d.toggle_immersive_menu()?; }
         if let Some(dim) = fb.dim_environment { d.set_passthrough_dim(dim); }
         if let Some(revision) = fb.settled_aether { d.finish_aether_transition(revision); }
         d.observe_cognitive_avatar(fb.avatar);
@@ -242,6 +248,8 @@ fn produce(
             fullscreen: c.fullscreen,
         });
         let scene = Snapshot {
+            overlay_session: d.overlay_session(),
+            exit_session: d.exit_session.take(),
             origin,
             aether_revision: d.aether_revision(),
             visuals: d.controller_visuals,
@@ -299,7 +307,9 @@ pub(super) fn run(
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
-        let tick = |backend: &Backend, origin, imports, settled_aether| Feedback {
+        let tick = |backend: &Backend, origin, imports, settled_aether, menu| Feedback {
+            menu,
+            opaque_session: backend.opaque_session,
             origin,
             settled_aether,
             dim_environment: backend.dim_environment,
@@ -312,7 +322,7 @@ pub(super) fn run(
             let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
             let mut inputs = Vec::new();
             let mut home = physical_select::Home::default();
-            requests.send(tick(&backend, home.count, Vec::new(), None))?;
+            requests.send(tick(&backend, home.count, Vec::new(), None, false))?;
             worker.thread().unpark();
             let mut scene = replies.recv()?;
             let mut revision = 1u64;
@@ -358,7 +368,7 @@ pub(super) fn run(
                     }
                 }
                 if ready {
-                    requests.send(tick(&backend, home.count, acks, settled_aether))?;
+                    requests.send(tick(&backend, home.count, acks, settled_aether, home.take_menu(backend.opaque_session)))?;
                     worker.thread().unpark();
                 }
                 let panels = scene
@@ -387,6 +397,10 @@ pub(super) fn run(
                         Ok(panels)
                     })
                     .transpose()?;
+                backend.overlay_session = scene.overlay_session;
+                if let Some(session) = scene.exit_session.take() {
+                    display.exit_session(session)?;
+                }
                 let input = Scene {
                     surfaces: &scene.geometry,
                     updated_panels: panels.as_deref(),

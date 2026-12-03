@@ -143,7 +143,8 @@ pub struct Display {
     present: Present,
     drain: Drain,
     close: Close,
-    projections: std::cell::OnceCell<GetProjections>,
+    projections: std::cell::OnceCell<(GetProjections, unsafe extern "C" fn(Handle) -> u64)>,
+    replay_head: std::cell::OnceCell<unsafe extern "C" fn(Handle, &Pose, i64) -> i32>,
     _stats: Arc<ValidationStats>,
     haptic: unsafe extern "C" fn(Handle, u32, f32, u32) -> i32,
     read_home: unsafe extern "C" fn(Handle, u32, *mut u64, *mut u32) -> i32,
@@ -233,6 +234,7 @@ impl Display {
                 drain,
                 close,
                 projections: std::cell::OnceCell::new(),
+                replay_head: std::cell::OnceCell::new(),
                 _stats: stats,
                 haptic,
                 read_home,
@@ -279,6 +281,13 @@ impl Display {
         let mut pressed = 0;
         let valid = unsafe { (self.read_home)(self.handle, hand as u32, &mut observed, &mut pressed) };
         (valid == 1).then_some((observed, pressed != 0))
+    }
+
+    pub fn exit_session(&self, session: u64) -> Result<()> {
+        unsafe {
+            let exit = self._lib.get::<unsafe extern "C" fn(Handle, u64) -> i32>(b"vultra_direct_exit_session\0")?;
+            check(exit(self.handle, session), "exit immersive session")
+        }
     }
 
     pub fn recenter(&self) -> bool {
@@ -333,24 +342,36 @@ impl Display {
             "OpenXR IPC already started"
         );
         unsafe {
+            let symbol: &[u8] = if self.isolated_replay() {
+                let sample = *self._lib.get(b"vultra_direct_replay_head\0")?;
+                self.replay_head.set(sample).expect("initialize replay head once");
+                b"vultra_direct_start_replay_clients\0"
+            } else { b"vultra_direct_start_clients\0" };
             let start: StartClients = *self
                 ._lib
-                .get(b"vultra_direct_start_clients\0")
+                .get(symbol)
                 .context("load direct OpenXR IPC service")?;
             let projections = *self
                 ._lib
                 .get(b"vultra_direct_projections\0")
                 .context("load direct OpenXR projection source")?;
+            let opaque_session = *self._lib.get(b"vultra_direct_opaque_session\0")?;
             check(start(self.handle), "start OpenXR IPC")?;
             self.projections
-                .set(projections)
+                .set((projections, opaque_session))
                 .expect("start OpenXR IPC once");
         }
         Ok(())
     }
 
+    pub(crate) fn opaque_session(&self) -> Option<u64> {
+        let (_, query) = self.projections.get()?;
+        let session = unsafe { query(self.handle) };
+        (session != 0).then_some(session)
+    }
+
     pub(crate) fn projections(&self) -> Result<Option<ProjectionFrame>> {
-        let Some(&provide) = self.projections.get() else {
+        let Some(&(provide, _)) = self.projections.get() else {
             return Ok(None);
         };
         let mut ptr = ptr::null();
@@ -459,6 +480,10 @@ impl Display {
                 return Ok((0, None));
             };
             let rotation = s.value.rotation();
+            if let Some(publish) = self.replay_head.get() {
+                let pose = Pose { rotation, position: s.value.position };
+                unsafe { check(publish(self.handle, &pose, s.mono_ns as i64), "publish isolated OpenXR head")?; }
+            }
             let [x, y, z, w] = rotation;
             let right = [
                 1. - 2. * (y * y + z * z),
