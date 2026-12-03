@@ -22,6 +22,7 @@ pub struct HostInput {
     cursor: Cursor,
     extent: [u16; 2],
     captured: bool,
+    enabled: bool,
     relative_axes: BTreeMap<u16, [bool; 2]>,
     keys: [u8; 32],
     button: Option<u32>,
@@ -31,6 +32,72 @@ pub struct HostInput {
 impl HostInput {
     pub fn attach(window: Window) -> Result<Self> {
         let (connection, _) = x11rb::connect(None)?;
+        Self::attach_on(connection, window)
+    }
+
+    pub fn companion() -> Result<Self> {
+        use x11rb::wrapper::ConnectionExt as _;
+        let (connection, screen) = x11rb::connect(None)?;
+        let root = connection.setup().roots[screen].root;
+        let window = connection.generate_id()?;
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                480,
+                160,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"Lumen - spatial keyboard and pointer",
+            )?
+            .check()?;
+        let user_time = connection
+            .intern_atom(false, b"_NET_WM_USER_TIME")?
+            .reply()?
+            .atom;
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                user_time,
+                AtomEnum::CARDINAL,
+                &[0],
+            )?
+            .check()?;
+        let mut input = Self::attach_on(connection, window)?;
+        input.enabled = false;
+        Ok(input)
+    }
+
+    pub fn enable_companion(&mut self, enabled: bool, desktop: &mut Desktop) -> Result<()> {
+        if enabled != self.enabled {
+            self.enabled = enabled;
+            if enabled {
+                self.connection.map_window(self.window)?.check()?;
+            } else {
+                if self.captured {
+                    self.release(desktop)?;
+                }
+                self.connection.unmap_window(self.window)?.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_on(connection: RustConnection, window: Window) -> Result<Self> {
         let geometry = connection.get_geometry(window)?.reply()?;
         let input = xinput::xi_query_version(&connection, 2, 1)?.reply()?;
         ensure!(
@@ -98,6 +165,7 @@ impl HostInput {
             cursor,
             extent: [geometry.width, geometry.height],
             captured: false,
+            enabled: true,
             relative_axes: BTreeMap::new(),
             keys: [0; 32],
             button: None,
@@ -211,6 +279,7 @@ impl HostInput {
             match event {
                 Event::FocusIn(e)
                     if e.event == self.window
+                        && self.enabled
                         && !self.captured
                         && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
                 {

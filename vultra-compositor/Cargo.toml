@@ -10,6 +10,7 @@ build = "../compile-shaders.rs"
 input-avatars = ["dep:xr-input-avatars"]
 
 [dependencies]
+ag-xrui-schema = { path = "../../xr-agxrui-bridge/crates/ag-xrui-schema" }
 xr-agent-avatar = { path = "../../xr-agent-avatar" }
 xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
 vultra-gpu = { path = "../vultra-gpu" }

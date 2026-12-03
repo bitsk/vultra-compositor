@@ -7,6 +7,7 @@ mod hand_tracking;
 mod input;
 mod recenter;
 mod ui_anchor;
+mod wireless_profile;
 
 use anyhow::{Context, Result, bail, ensure};
 use environment::Environment;
@@ -30,6 +31,8 @@ const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_
 
 struct Options {
     environment: PathBuf,
+    aether_environments: Option<PathBuf>,
+    wireless: bool,
     seconds: u64,
     capture_dir: Option<PathBuf>,
     validation: bool,
@@ -47,6 +50,8 @@ impl Options {
         let mut o = Self {
             environment: "/usr/share/xr/environments/qingkong/environment.json".into(),
             seconds: 0,
+            aether_environments: None,
+            wireless: false,
             passthrough: match env::var("XR_ENVIRONMENT_MODE").as_deref() {
                 Ok("passthrough") => true,
                 Err(env::VarError::NotPresent) | Ok("opaque") => false,
@@ -65,6 +70,13 @@ impl Options {
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--aether-environments" => {
+                    let root =
+                        PathBuf::from(args.next().context("missing Aether asset directory")?);
+                    o.environment = root.join("qingkong/environment.json");
+                    o.aether_environments = Some(root);
+                }
+                "--wireless-stream-hmd" => o.wireless = true,
                 "--environment" => {
                     o.environment = args.next().context("--environment requires a path")?.into()
                 }
@@ -117,7 +129,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "xr-shell [--environment FILE] [--seconds N] [--capture-dir DIR] [--validation] [--view-scale 0.1..1] [--ui-anchor=stage|head] [--single-window=projection|quad]\n\
+                        "xr-shell [--environment FILE | --aether-environments DIR] [--wireless-stream-hmd] [--seconds N] [--capture-dir DIR] [--validation] [--view-scale 0.1..1] [--ui-anchor=stage|head] [--single-window=projection|quad]\n\
                               --seconds 0 runs until SIGINT/SIGTERM or runtime session shutdown.\n\
                               Write an ASCII label to DIR/capture.request to save that frame's two eyes and metadata."
                     );
@@ -255,6 +267,7 @@ struct Summary {
     environment: Option<String>,
     passthrough: Option<serde_json::Value>,
     runtime_alpha_supported: bool,
+    aether: Value,
     runtime_recenter_count: u64,
     home_recenter_count: u64,
     validation_enabled: bool,
@@ -322,6 +335,12 @@ fn entry() -> Result<()> {
 
 fn run(options: &Options, summary: &mut Summary) -> Result<()> {
     let environment = Environment::load(&options.environment)?;
+    if options.aether_environments.is_some() {
+        ensure!(
+            environment.id == "qingkong",
+            "Aether requires Qingkong as its base panorama"
+        );
+    }
     println!("XR_ENVIRONMENT={}", environment.id);
     summary.environment = Some(environment.id.clone());
     let quit = Arc::new(AtomicBool::new(false));
@@ -426,6 +445,7 @@ fn render_session(
     );
     let mut extensions = xr::ExtensionSet::default();
     extensions.khr_vulkan_enable2 = true;
+    extensions.fb_display_refresh_rate = options.wireless && available.fb_display_refresh_rate;
     extensions.ext_hand_tracking = available.ext_hand_tracking;
     extensions.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
     extensions.ext_hand_interaction = available.ext_hand_interaction;
@@ -524,6 +544,9 @@ fn render_session(
         options.scale,
     )
     .context("initialize Vulkan renderer and OpenXR eye swapchains")?;
+    if let Some(root) = options.aether_environments.as_ref() {
+        renderer.load_aether(root, environment)?;
+    }
     if options.components && options.presentation == Presentation::Desktop {
         renderer.initialize_companion()?;
     }
@@ -537,6 +560,25 @@ fn render_session(
         });
         let mut new_desktop = desktop::Desktop::new(&path, options.debug_input)
             .context("create desktop component socket")?;
+        if options.aether_environments.is_some() {
+            use xr_component_ipc::{AetherPreset as P, AetherTheme};
+            let mut supported = vec![P::Qingkong, P::Liuxia, P::Xingye];
+            if summary.runtime_alpha_supported {
+                supported.push(P::Lingtou);
+            }
+            new_desktop.configure_aether(
+                AetherTheme::Official {
+                    id: if options.passthrough {
+                        P::Lingtou
+                    } else {
+                        P::Qingkong
+                    },
+                },
+                &supported,
+                false,
+            )?;
+            new_desktop.synchronize_appearance_with_scan();
+        }
         new_desktop.single_window_trial = options.presentation != Presentation::Desktop;
         new_desktop.set_ui_anchor(summary.ui_anchor.offset());
         *desktop = Some(new_desktop);
@@ -551,7 +593,15 @@ fn render_session(
     }
     summary.initialization_stage = Some("complete");
     eprintln!("XR_INIT_STAGE=complete STATUS=complete");
+    let hand_support = extensions.ext_hand_tracking && instance.supports_hand_tracking(system)?;
+    let hands = hand_tracking::Tracking::new(hand_support, &session)?;
+    let profile = options
+        .wireless
+        .then(|| wireless_profile::Wireless::new(&instance, system, &modes, hand_support))
+        .transpose()?;
     let result = frame_loop(
+        hands,
+        profile,
         options,
         summary,
         &instance,
@@ -567,6 +617,7 @@ fn render_session(
         desktop_origin,
     );
     summary.focus_quad = renderer.quad_status();
+    summary.aether = renderer.sky_status();
     summary.passthrough = renderer.passthrough_status();
     if let Some(d) = desktop.as_mut() {
         d.set_xr_focus(false);
@@ -610,6 +661,8 @@ fn render_session(
 
 #[allow(clippy::too_many_arguments)]
 fn frame_loop(
+    mut hands: hand_tracking::Tracking,
+    mut profile: Option<wireless_profile::Wireless>,
     options: &Options,
     summary: &mut Summary,
     instance: &xr::Instance,
@@ -626,7 +679,6 @@ fn frame_loop(
 ) -> Result<bool> {
     let mut controls = controls::Controls::new();
     renderer.runtime_alpha_supported = summary.runtime_alpha_supported;
-    let mut hands = hand_tracking::Tracking::new(instance, session);
     let reference = options
         .hand_reference_capture
         .as_ref()
@@ -638,6 +690,14 @@ fn frame_loop(
             "XR_HAND_REFERENCE source=recorded capture_only=true action_routes=none projection_layers=0"
         );
     }
+    let mut host = if options.wireless && options.components && env::var_os("DISPLAY").is_some() {
+        Some(vultra_runtime::host_input::HostInput::companion()?)
+    } else {
+        None
+    };
+    let mut host_view = None;
+    let mut previous_reticle = None;
+    let mut xr_focused = false;
     let mut pending_recenter = None;
     let space_kind = if summary.reference_space.as_deref() == Some("STAGE") {
         xr::ReferenceSpaceType::STAGE
@@ -672,11 +732,20 @@ fn frame_loop(
                     println!("XR_SESSION_STATE={state:?}");
                     summary.session_states.push(format!("{state:?}"));
                     if let Some(d) = desktop {
-                        d.set_xr_focus(!yielding && state == xr::SessionState::FOCUSED);
+                        xr_focused = !yielding && state == xr::SessionState::FOCUSED;
+                        if let Some(host) = &mut host {
+                            host.enable_companion(xr_focused, d)?;
+                        }
+                        d.set_xr_focus(xr_focused);
                     }
                     match state {
                         xr::SessionState::READY => {
                             session.begin(VIEW_TYPE)?;
+                            if let Some(profile) = &mut profile
+                                && instance.exts().fb_display_refresh_rate.is_some()
+                            {
+                                profile.refresh_rate(session.get_display_refresh_rate()?)?;
+                            }
                             running = true;
                             summary.cleanup.session_begun = true;
                             started = Some(Instant::now());
@@ -689,6 +758,11 @@ fn frame_loop(
                         xr::SessionState::EXITING => return Ok(yielding),
                         xr::SessionState::LOSS_PENDING => bail!("OpenXR session loss pending"),
                         _ => {}
+                    }
+                }
+                xr::Event::DisplayRefreshRateChangedFB(e) => {
+                    if let Some(profile) = &mut profile {
+                        profile.refresh_rate(e.to_display_refresh_rate())?;
                     }
                 }
                 xr::Event::InstanceLossPending(_) => bail!("OpenXR instance loss pending"),
@@ -736,6 +810,13 @@ fn frame_loop(
         let cpu_start = timeline::thread_cpu();
         let core_start = unsafe { libc::sched_getcpu() };
         if let Some(d) = desktop {
+            if let Some(host) = &mut host {
+                let pose = host_view.map(|(p, _)| p);
+                host.poll(d, pose, host_view.map_or([0.; 2], |(_, fov)| fov))?;
+                if xr_focused {
+                    d.set_xr_focus(true);
+                }
+            }
             d.tick()?;
             renderer.dmabufs.poll_dmabuf()?;
             for (id, image) in d.take_dmabuf_imports() {
@@ -760,7 +841,16 @@ fn frame_loop(
         times[1] = timeline::now();
         controls.poll();
         home_recenter_pending |= controls.take_home_recenter();
-        renderer.set_passthrough_visible(controls.passthrough(options.passthrough));
+        if let Some(xr_component_ipc::AetherTheme::Official { id }) =
+            desktop.as_ref().and_then(desktop::Desktop::aether_theme)
+        {
+            renderer.select_aether(*id)?;
+            if renderer.aether_settled() && let Some(d) = desktop.as_mut() {
+                d.finish_aether_transition(d.aether_revision());
+            }
+        } else {
+            renderer.set_passthrough_visible(controls.passthrough(options.passthrough));
+        }
         let blend_mode = if renderer.runtime_alpha_active() {
             xr::EnvironmentBlendMode::ALPHA_BLEND
         } else {
@@ -855,6 +945,7 @@ fn frame_loop(
         }
         if !flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
             if let Some(d) = desktop.as_mut() {
+                host_view = None;
                 d.invalidate_horizon_head();
             }
             stream.end(state.predicted_display_time, blend_mode, &[])?;
@@ -889,9 +980,19 @@ fn frame_loop(
             if let Some(centre) = recenter::center_eye(flags, &views) {
                 let q = centre.orientation;
                 d.observe_horizon_head(head_position, [q.x, q.y, q.z, q.w]);
-                d.observe_view_bounds(recenter::binocular_bounds(q, &views)?)?;
+                let bounds = recenter::binocular_bounds(q, &views)?;
+                d.observe_view_bounds(bounds)?;
+                let vertical = views
+                    .iter()
+                    .map(|v| (v.fov.angle_up - v.fov.angle_down).to_degrees())
+                    .fold(f32::INFINITY, f32::min);
+                host_view = Some((
+                    (head_position, [q.x, q.y, q.z, q.w]),
+                    [bounds[1] - bounds[0], vertical],
+                ));
                 geometry_changed = d.update_head(head_position, [q.x, q.y, q.z, q.w], dt);
             } else {
+                host_view = None;
                 d.invalidate_horizon_head();
             }
         }
@@ -902,7 +1003,7 @@ fn frame_loop(
         }
         let head_controls_done = timeline::now();
         let hand_joints = if controls.sample_hands() {
-            hands.sample(space, state.predicted_display_time)
+            hands.sample(space, state.predicted_display_time)?
         } else {
             [None, None]
         };
@@ -928,6 +1029,17 @@ fn frame_loop(
             }
         }
         if let Some(d) = desktop.as_mut() {
+            if let (Some(profile), Some((_, fov))) = (&mut profile, host_view) {
+                profile.publish(
+                    d,
+                    fov,
+                    state.predicted_display_period.as_nanos(),
+                    input
+                        .as_ref()
+                        .is_some_and(input::Input::has_controller_profile),
+                    host.is_some(),
+                )?;
+            }
             d.observe_cognitive_wrists(hand_joints.each_ref().map(|hand| {
                 let joints = hand.as_ref()?;
                 let wrist = &joints[xr::HandJoint::WRIST];
@@ -967,7 +1079,16 @@ fn frame_loop(
                 geometry_changed |= layout_changed;
             }
             input_times[2] = timeline::now();
-            let poses = (geometry_changed || !d.spatial_fast_path).then(|| d.panel_poses());
+            let reticle = host.as_ref().and_then(|host| host.reticle(d, host_view?.0));
+            let reticle_frame = reticle.as_ref().map(|p| p.frame);
+            let refresh =
+                geometry_changed || !d.spatial_fast_path || reticle_frame != previous_reticle;
+            previous_reticle = reticle_frame;
+            let poses = refresh.then(|| {
+                let mut poses = d.panel_poses();
+                poses.extend(reticle);
+                poses
+            });
             renderer.update_panel_poses(poses, head_position)?;
             input_times[3] = timeline::now();
             // Optical hands use measured grip/aim and the existing 6DoF routes.
@@ -1052,6 +1173,7 @@ fn frame_loop(
                 .observe(flags, &views, state.predicted_display_time);
             ensure!(views.len() == 2, "runtime changed stereo view count");
             if let Some(d) = desktop.as_mut() {
+                host_view = None;
                 d.invalidate_horizon_head();
             }
             stream.end(state.predicted_display_time, blend_mode, &[])?;

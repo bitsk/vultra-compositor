@@ -2,7 +2,7 @@
 #[path = "../controller_actions.rs"]
 mod controller_actions;
 mod direct_scan;
-mod host_input;
+use vultra_runtime::host_input;
 #[path = "physical_select/mod.rs"]
 mod physical_select;
 

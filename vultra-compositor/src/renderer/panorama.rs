@@ -68,8 +68,7 @@ impl PanoramaTexture {
         })
     }
 
-    /// Call after begin retires this slot and before beginning the panel render pass.
-    pub fn record_upload(&mut self, cmd: vk::CommandBuffer, slot: usize) -> Result<()> {
+    pub(super) fn retire_upload(&mut self, slot: usize) {
         if self
             .upload
             .as_ref()
@@ -77,6 +76,11 @@ impl PanoramaTexture {
         {
             self.upload = None;
         }
+    }
+
+    /// Call after begin retires this slot and before beginning the panel render pass.
+    pub fn record_upload(&mut self, cmd: vk::CommandBuffer, slot: usize) -> Result<()> {
+        self.retire_upload(slot);
         let Some(pixels) = self.pixels.as_ref() else {
             return Ok(());
         };

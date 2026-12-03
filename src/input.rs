@@ -63,6 +63,13 @@ pub struct Input {
     scroll_ok: [bool; 2],
 }
 impl Input {
+    pub fn has_controller_profile(&self) -> bool {
+        self.profiles
+            .iter()
+            .zip(self.profile_is_hand)
+            .any(|(p, hand)| *p != xr::Path::NULL && !hand)
+    }
+
     pub fn optical_hands(&self) -> [bool; 2] {
         self.optical_hands
     }

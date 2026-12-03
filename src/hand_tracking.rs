@@ -7,22 +7,12 @@ pub struct Tracking {
     previous: [bool; 2],
 }
 impl Tracking {
-    pub fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Self {
-        let trackers = if instance.exts().ext_hand_tracking.is_some() {
-            match (
-                session.create_hand_tracker(xr::Hand::LEFT),
-                session.create_hand_tracker(xr::Hand::RIGHT),
-            ) {
-                (Ok(l), Ok(r)) => Some([l, r]),
-                (l, r) => {
-                    eprintln!(
-                        "XR_HAND_TRACKING_INIT left={:?} right={:?}",
-                        l.err(),
-                        r.err()
-                    );
-                    None
-                }
-            }
+    pub fn new(supported: bool, session: &xr::Session<xr::Vulkan>) -> xr::Result<Self> {
+        let trackers = if supported {
+            Some([
+                session.create_hand_tracker(xr::Hand::LEFT)?,
+                session.create_hand_tracker(xr::Hand::RIGHT)?,
+            ])
         } else {
             None
         };
@@ -30,31 +20,25 @@ impl Tracking {
             "XR_HAND_TRACKING extension=XR_EXT_hand_tracking trackers={} joints=26",
             trackers.is_some()
         );
-        Self {
+        Ok(Self {
             trackers,
             frames: 0,
             previous: [false; 2],
-        }
+        })
     }
     pub fn sample(
         &mut self,
         base: &xr::Space,
         time: xr::Time,
-    ) -> [Option<xr::HandJointLocations>; 2] {
+    ) -> xr::Result<[Option<xr::HandJointLocations>; 2]> {
         self.frames += 1;
-        let samples = std::array::from_fn(|hand| {
-            self.trackers
-                .as_ref()
-                .and_then(|t| match base.locate_hand_joints(&t[hand], time) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if self.frames % 240 == 1 {
-                            eprintln!("XR_HAND_TRACKING_ERROR hand={hand} result={e:?}");
-                        }
-                        None
-                    }
-                })
-        });
+        let samples = match &self.trackers {
+            Some([left, right]) => [
+                base.locate_hand_joints(left, time)?,
+                base.locate_hand_joints(right, time)?,
+            ],
+            None => [None, None],
+        };
         let active = std::array::from_fn(|h| samples[h].is_some());
         if active != self.previous || self.frames % 240 == 1 {
             eprintln!(
@@ -65,7 +49,7 @@ impl Tracking {
             );
             self.previous = active;
         }
-        samples
+        Ok(samples)
     }
 }
 

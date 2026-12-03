@@ -52,6 +52,23 @@ pub struct Environment {
     pub yaw: f32,
 }
 
+pub fn verify_aether(root: &Path, preset: &str, panorama: Option<&Environment>) -> Result<()> {
+    use ag_xrui_schema::theme::{PackagedSkyField, PackagedTheme};
+    let dir = root.join(preset);
+    let theme: PackagedTheme = serde_json::from_slice(&fs::read(dir.join("theme.json"))?)?;
+    ensure!(theme.id.as_str().strip_prefix("aether.") == Some(preset), "Aether identity mismatch");
+    match (&theme.sky_field, panorama) {
+        (PackagedSkyField::Equirectangular(texture), Some(env)) => ensure!(
+            env.id == preset && texture.sha256 == env.sha256 && texture.width == env.width
+                && texture.height == env.height, "Aether panorama differs from the environment manifest"),
+        (PackagedSkyField::Passthrough, None) if preset == "lingtou" => (),
+        _ => anyhow::bail!("unexpected Aether sky field"),
+    }
+    ensure!(theme.cover.file == "cover.png" && format!("{:x}", Sha256::digest(fs::read(dir.join("cover.png"))?)) == theme.cover.sha256,
+            "Aether cover checksum mismatch");
+    Ok(())
+}
+
 impl Environment {
     pub fn load(path: &Path) -> Result<Self> {
         let m: Manifest = serde_json::from_slice(

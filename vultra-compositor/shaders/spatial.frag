@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 struct Item{vec4 centre;vec4 right_width;vec4 down_height;vec4 uvrect;vec4 logical;vec4 extra;vec4 tint;vec4 controls;};
+layout(set=0,binding=0) uniform sampler2D chroma;
 layout(set=0,binding=1) uniform sampler2D atlas;
 layout(set=0,binding=2,std430) readonly buffer Draws{Item items[];};
 layout(push_constant) uniform View{vec4 fov;vec4 orientation;vec4 environment;vec4 origin;}view;
@@ -51,6 +52,13 @@ void main(){
  float mask=1.-smoothstep(-aa,aa,distance);if(mask<.001)discard;
  vec2 atlas_uv=item.uvrect.xy+clamp(local_uv,0.,1.)*item.uvrect.zw;
  vec4 glyph=texture(atlas,atlas_uv);
+ if(item.extra.w < 0.) glyph=vec4(1.);
+ if(item.extra.w > 0.) {
+  float y=(255.*glyph.r-16.)/219.;
+  vec2 uv=(255.*texture(chroma,atlas_uv+vec2(.5/float(textureSize(atlas,0).x),0)).rg-128.)/224.;
+  vec3 rgb=clamp(y+vec3(1.5748*uv.y,-.187324*uv.x-.468124*uv.y,1.8556*uv.x),0.,1.);
+  glyph=vec4(mix(rgb/4.5,pow((rgb+.099)/1.099,vec3(1./.45)),step(.081,rgb)),1.);
+ }
  vec4 base=vec4(0);
  if(material==1.||material==3.||material==5.){
   vec4 tint=item.tint;
