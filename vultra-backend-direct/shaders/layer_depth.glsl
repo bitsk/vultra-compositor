@@ -58,6 +58,18 @@ bool in_rank(float t,int own,vec2 optical,vec3 ray) {
     if (eye.draw.y<0) return true;
     int rank=0;
     int surfaces=int(scene.settings.x);
+#ifdef FLAT_RANK
+    // Two crossing panes draw the second pane once between the two ranks of
+    // the first. No other primitives or projected layers participate.
+    if (surfaces==2) {
+        int other=1-own;
+        Hit h;
+        bool behind=inside_bounds(other,optical)
+            && intersect_shape(scene.shapes[other],eye.origin.xyz,ray,h)
+            && farther(h.t,other,t,own);
+        return int(behind)==eye.draw.y;
+    }
+#endif
     for (int i=0;i<surfaces;i++) {
         if (i==own || !inside_bounds(i,optical)) continue;
         Hit h;

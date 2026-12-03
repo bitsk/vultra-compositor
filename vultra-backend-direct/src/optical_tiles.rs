@@ -764,17 +764,32 @@ impl OpticalGrid {
     /// The tile bounds enclose all three calibrated rays. A homography over a
     /// forward-facing planar footprint attains its extrema at its four corners.
     fn proves_solid(eye: &Eye, surface: &Surface, tile: Tile, optimized: bool) -> bool {
+        Self::proves_interior(eye, surface, tile, optimized, false)
+    }
+
+    pub(crate) fn covers_optical_field(&self, eye: &Eye, surface: &Surface) -> bool {
+        Self::proves_interior(eye, surface, self.levels[0][0], true, true)
+    }
+
+    fn proves_interior(eye: &Eye, surface: &Surface, tile: Tile, optimized: bool, geometry_only: bool) -> bool {
         let f = surface.frame;
         if f.curve != 0.
             || surface.tint[3] != 1.
             || surface.texture.is_none()
             || !matches!(surface.effect, crate::SurfaceEffect::None)
-            || !surface.coverage.has_solid()
+            || (!geometry_only && !surface.coverage.has_solid())
         {
             return false;
         }
-        let [u0, v0, u1, v1] = tile.uv.shader_bounds();
-        if u0 < 0. || v0 < 0. || u1 > 1. || v1 > 1. {
+        let [mut u0, mut v0, mut u1, mut v1] = tile.uv.shader_bounds();
+        if geometry_only {
+            // Every channel rejects rays outside the optical mask in the shader.
+            u0 = u0.max(0.);
+            v0 = v0.max(0.);
+            u1 = u1.min(1.);
+            v1 = v1.min(1.);
+            if u0 > u1 || v0 > v1 { return false; }
+        } else if u0 < 0. || v0 < 0. || u1 > 1. || v1 > 1. {
             return false;
         }
         let q = [eye.rotation[0], eye.rotation[1], eye.rotation[2]];
@@ -834,7 +849,7 @@ impl OpticalGrid {
                 }
             }
         }
-        if surface.coverage.fully_solid() {
+        if geometry_only || surface.coverage.fully_solid() {
             return true;
         }
         let guard = 4. * tex_step.max(surface.coverage.texel_uv) + tex_step;
@@ -1093,7 +1108,15 @@ impl OpticalGrid {
                 }
                 if group.len() > 1 {
                     let members: Vec<_> = group.iter().map(|&i| visible[i]).collect();
-                    if group.len() == 2 {
+                    // Large intersecting planes only change order along their seam.
+                    // Prove painter order per optical tile away from that seam.
+                    let large_pair = members.len() == 2 && members.iter().all(|(p, surface)| {
+                        let [l, t, r, b] = p.uv.shader_bounds();
+                        surface.frame.curve == 0. && surface.texture.is_some()
+                            && matches!(surface.effect, crate::SurfaceEffect::None)
+                            && (r.min(1.) - l.max(0.)).max(0.) * (b.min(1.) - t.max(0.)).max(0.) > 0.25
+                    });
+                    if group.len() == 2 && !large_pair {
                         regions.push(region(root, eye.viewport, &members, None));
                     } else {
                         regions.extend(self.partition(eye, &members, false)?);
@@ -1175,7 +1198,16 @@ impl OpticalGrid {
                     height: h,
                 },
             };
-            regions.push(region(t, scissor, &visible, certified.as_deref()));
+            if !projections && certified.is_none() {
+                // Only surfaces in the same depth cycle need per-fragment rank
+                // comparisons. Other groups blend in their certified order.
+                for group in depth_groups(eye, t.uv, &visible).into_iter().rev() {
+                    let members: Vec<_> = group.into_iter().map(|i| visible[i]).collect();
+                    regions.push(region(t, scissor, &members, None));
+                }
+            } else {
+                regions.push(region(t, scissor, &visible, certified.as_deref()));
+            }
         }
         Ok(regions)
     }
@@ -1293,6 +1325,16 @@ mod order_tests {
         grid.levels[2][i].uv.hi = [0.51, 0.51];
         window.frame.position[0] = 0.99 * window.frame.size[0] / 2.;
         assert!(grid.opaque_core(&eye, &window, true).is_none());
+
+        // The full-field shader still samples alpha and masks invalid lens rays.
+        grid.levels[0][0] = grid.levels[2][i];
+        grid.levels[0][0].uv = Bounds { lo: [-0.1; 2], hi: [1.1; 2] };
+        window.frame.position = [0., 0., -1.];
+        window.frame.size = [6.; 2];
+        window.coverage = Default::default();
+        assert!(grid.covers_optical_field(&eye, &window));
+        window.frame.position[0] = 3.;
+        assert!(!grid.covers_optical_field(&eye, &window));
     }
 
     #[test]

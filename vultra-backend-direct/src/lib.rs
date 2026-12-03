@@ -72,7 +72,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 29]; 2],
+    pipelines: [[vk::Pipeline; 37]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -105,7 +105,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 29]; 2],
+            pipelines: [[vk::Pipeline::null(); 37]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -297,15 +297,37 @@ impl Graphics {
                 fragment!("sky-window-backdrop.spv"),
             ),
             (
+                31,
+                shader!("sky-mesh-backdrop.spv"),
+                fragment!("rgb-sky-window-backdrop.spv"),
+            ),
+            (
+                34,
+                shader!("sky-mesh-backdrop.spv"),
+                fragment!("full-rgb-sky-window-backdrop.spv"),
+            ),
+            (
                 18,
                 shader!("panorama-mesh-backdrop.spv"),
                 fragment!("panorama-window-backdrop.spv"),
+            ),
+            (
+                32,
+                shader!("panorama-mesh-backdrop.spv"),
+                fragment!("rgb-panorama-window-backdrop.spv"),
+            ),
+            (
+                35,
+                shader!("panorama-mesh-backdrop.spv"),
+                fragment!("full-rgb-panorama-window-backdrop.spv"),
             ),
             (1, shader!("panorama-mesh.spv"), fragment!("panorama-sky.spv")),
             (3, layer, fragment!("glass.spv")),
             (4, layer, fragment!("window.spv")),
             (22, layer, fragment!("flat-window.spv")),
             (5, layer, fragment!("rank-glass.spv")),
+            (29, layer, fragment!("rank-flat-rgb.spv")),
+            (30, layer, fragment!("rank-flat-glass.spv")),
             (27, shader!("flat-core-mesh.spv"), fragment!("flat-core.spv")),
             (28, shader!("opaque-core-mesh.spv"), fragment!("opaque-core.spv")),
             (25, layer, fragment!("body-only.spv")),
@@ -318,6 +340,16 @@ impl Graphics {
                 19,
                 shader!("camera-mesh-backdrop.spv"),
                 fragment!("camera-window-backdrop.spv"),
+            ));
+            variants.push((
+                33,
+                shader!("camera-mesh-backdrop.spv"),
+                fragment!("rgb-camera-window-backdrop.spv"),
+            ));
+            variants.push((
+                36,
+                shader!("camera-mesh-backdrop.spv"),
+                fragment!("full-rgb-camera-window-backdrop.spv"),
             ));
             variants.push((2, shader!("camera-mesh.spv"), fragment!("camera-sky.spv")));
         }
@@ -848,6 +880,8 @@ impl DirectRenderer {
                 }
                 let ordered = n < 2 || region.ordered;
                 let ranked = !ordered || p > 1;
+                let flat_rank = ranked && p == 0 && region.surfaces.iter().all(|s|
+                    s.frame.curve == 0. && matches!(s.effect, SurfaceEffect::None));
                 let pair = if ranked && p == 0 {
                     companion::enclosing_halo(&region.surfaces)
                 } else {
@@ -965,8 +999,6 @@ impl DirectRenderer {
                     let texture = surface.texture;
                     if let Some(t) = texture {
                         bind(set, 1, t);
-                        // The shader declares both combined samplers. RGB draws never
-                        // sample binding 12 but still require a valid descriptor.
                         bind(set, 12, Texture { view: t.chroma.unwrap_or(t.view), ..t });
                     }
                     let group = if p != 0 {
@@ -982,17 +1014,24 @@ impl DirectRenderer {
                         && matches!(surface.effect, SurfaceEffect::None);
                     let pipeline = match (group, planar) {
                         (_, _) if backdrop => {
-                            if camera.is_some() {
+                            let background = if camera.is_some() {
                                 19
                             } else if panorama.is_some() {
                                 18
                             } else {
                                 17
+                            };
+                            match texture {
+                                Some(t) if t.chroma.is_some() => background,
+                                _ if grid.covers_optical_field(eye, surface) => background + 17,
+                                _ => background + 14,
                             }
                         }
                         (_, _) if projection_sky => 20,
                         (_, _) if fused => 15,
                         (_, _) if pair.is_some() => 26,
+                        (_, _) if flat_rank && texture.is_some() => 29,
+                        (_, _) if flat_rank => 30,
                         (3, _) if matches!(surface.effect, SurfaceEffect::Mesh { .. }) => 25,
                         (3, false) if self.scene_optimizations
                             && texture.is_some()
@@ -1002,7 +1041,7 @@ impl DirectRenderer {
                         (11, true) => 14,
                         _ => group + usize::from(texture.is_some()),
                     };
-                    if pipeline == 19 {
+                    if matches!(pipeline, 19 | 33 | 36) {
                         camera_window[eye_index] = scissors[i].map(|s| s.0);
                     }
                     pipelines.push(pipeline);
@@ -1060,6 +1099,7 @@ impl DirectRenderer {
                         count,
                     });
                     stats.optical_draws += 1;
+                    stats.full_rgb_windows += usize::from(matches!(pipelines[i], 34..=36));
                     stats.generic_windows += usize::from(pipelines[i] == 4);
                     stats.planar_windows += usize::from(matches!(pipelines[i], 10 | 22));
                     stats.ordered_draws += usize::from(!ranked || pair.is_some());
@@ -1139,7 +1179,7 @@ impl DirectRenderer {
             panel_viewports([eyes[0].viewport, eyes[1].viewport], extent)
                 && plans.iter().zip(eyes).all(|(draws, eye)| {
                     draws.first().is_some_and(|d| {
-                        matches!(d.pipeline, 0..=2 | 17..=20) && d.scissor == eye.viewport
+                        matches!(d.pipeline, 0..=2 | 17..=20 | 31..=36) && d.scissor == eye.viewport
                     }) && draws.iter().all(|d| d.core.is_none())
                 })
         });

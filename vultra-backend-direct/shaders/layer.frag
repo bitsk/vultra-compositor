@@ -3,7 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 // A sampled window has no companion mesh. Ranked draws still query other
 // surfaces, including their real mesh intersections, when ordering the ray.
-#if defined(CHECK_RANK) || (!defined(TEXTURE_INPUT) && !defined(PROJECTION_DRAW) && !defined(PLAIN_GLASS))
+#if !defined(FLAT_RANK) && (defined(CHECK_RANK) || (!defined(TEXTURE_INPUT) && !defined(PROJECTION_DRAW) && !defined(PLAIN_GLASS)))
 #define COMPANION_FRAGMENT
 #endif
 #include "scene_block.glsl"
@@ -115,8 +115,8 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
     return vec2((p.flags.x & 2u) != 0u ? s[c]*a : s[c],a);
 #else
     int i = eye.draw.x;
-    if (!inside_bounds(i,optical)) return vec2(0.);
     Shape s = scene.shapes[i];
+    if (!inside_bounds(i,optical)) return vec2(0.);
 #ifdef PLANAR_DRAW
     if (ray.z <= 1e-6 || any(lessThan(ray.xy, vec2(0.))) ||
         any(greaterThan(ray.xy, vec2(ray.z)))) return vec2(0.);
@@ -173,6 +173,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
 #endif
 #endif
 #endif
+
 }
 
 #ifdef WINDOW_BACKDROP
@@ -246,8 +247,30 @@ bool interior(vec3 plane, vec3 dx, vec3 dy, Shape s, out Footprint f) {
 }
 #endif
 
+#ifdef FULL_RGB
+// Full-field draws have no geometric edge in the optical aperture. Keep
+// implicit gradients uniform, including GPU helper lanes at the lens mask.
+vec2 field_channel(int c, vec3 plane, vec2 optical) {
+    Shape s = scene.shapes[0];
+    int flags = int(s.material.y);
+    vec4 texel = texture(source, plane.xy / max(plane.z, 1e-6));
+    float a = (flags & 2) != 0 ? 1. : texel.a;
+    vec2 channel = vec2(premult_channel(texel[c], a, flags) * s.tint[c], a);
+    return inside_optical(optical) ? channel : vec2(0.);
+}
+#endif
+
 void main() {
 #ifdef WINDOW_BACKDROP
+#ifdef FULL_RGB
+    vec2 r = field_channel(0,red_ray,red_blue_uv.xy);
+    vec2 g = field_channel(1,green_ray,green_uv);
+    vec2 b = field_channel(2,blue_ray,red_blue_uv.zw);
+    if (!inside_optical(red_blue_uv.xy) && !inside_optical(green_uv) && !inside_optical(red_blue_uv.zw)) {
+        colour = vec4(0.,0.,0.,eye.draw.w < 0 ? 1. : 0.);
+        return;
+    }
+#else
     // Take the gradients before branches on per-pixel lens or window coverage.
     vec3 rx=dFdx(red_ray), ry=dFdy(red_ray);
     vec3 gx=dFdx(green_ray), gy=dFdy(green_ray);
@@ -269,6 +292,7 @@ void main() {
     vec2 g=composite_channel(1,green_ray,green_uv,gx,gy);
     vec2 b=composite_channel(2,blue_ray,red_blue_uv.zw,bx,by);
 #else
+#ifndef RGB_ONLY
     Shape window = scene.shapes[0];
     int flags = int(window.material.y);
     Footprint rf, gf, bf;
@@ -282,9 +306,11 @@ void main() {
                            premult_channel(rgb.b,1.,flags))*window.tint.rgb,float(eye.draw.w != 0));
         return;
     }
+#endif
     vec2 r=component(0,red_ray,red_blue_uv.xy,rx,ry,vec4(0.));
     vec2 g=component(1,green_ray,green_uv,gx,gy,vec4(0.));
     vec2 b=component(2,blue_ray,red_blue_uv.zw,bx,by,vec4(0.));
+#endif
 #endif
 #elif defined(FUSED_PROJECTION)
     vec2 r=composite_channel(0,red_ray,red_blue_uv.xy,dFdx(red_ray),dFdy(red_ray));

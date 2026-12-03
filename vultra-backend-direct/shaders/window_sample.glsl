@@ -24,8 +24,12 @@ float video_linear(float code) {
 }
 const vec3 decode[3] = vec3[](vec3(1.,0.,1.5748),vec3(1.,-.187324,-.468124),vec3(1.,1.8556,0.));
 vec2 window_channel(int c, Footprint f, int flags) {
-    if ((flags & 8) != 0) return vec2(video_linear(dot(video_codes(f), decode[c])), 1.);
+#ifdef RGB_ONLY
     vec4 pixel = sample_plane(source, f);
+#else
+    if ((flags & 8) != 0) return vec2(video_linear(dot(video_codes(f), decode[c])), 1.);
+    vec4 pixel = textureGrad(source, f.uv, f.dx, f.dy);
+#endif
     return vec2(pixel[c], pixel.a);
 }
 

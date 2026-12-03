@@ -179,6 +179,7 @@ pub struct VisibilityStats {
     pub generic_windows: usize,
     pub planar_windows: usize,
     pub opaque_cores: usize,
+    pub full_rgb_windows: usize,
     pub culled_scissor_pixels: u64,
     pub opaque_colour_pixels: u64,
     pub constant_field_pixels: u64,
@@ -309,6 +310,9 @@ impl Scene {
                         | match s.coverage.encoding {
                             SampleEncoding::LinearPremultiplied => 0,
                             SampleEncoding::Opaque => 2,
+                            // Keep the encoded-space filtering contract, including
+                            // for ARGB clients that declare the entire buffer opaque.
+                            SampleEncoding::SrgbPremultiplied if s.coverage.solid == [u32::MAX; 2] => 6,
                             SampleEncoding::SrgbPremultiplied => 4,
                         }) as f32,
                     f32::from_bits(s.coverage.empty[0]),

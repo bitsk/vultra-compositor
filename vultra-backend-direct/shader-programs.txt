@@ -10,10 +10,16 @@ panorama-sky.spv sky.frag -DHAS_PANORAMA
 camera-sky.spv sky.frag -DHAS_CAMERA
 sky-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW
 sky-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT
+rgb-sky-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DRGB_ONLY
+full-rgb-sky-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DRGB_ONLY -DFULL_RGB
 panorama-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW -DHAS_PANORAMA
 panorama-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_PANORAMA
+rgb-panorama-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_PANORAMA -DRGB_ONLY
+full-rgb-panorama-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_PANORAMA -DRGB_ONLY -DFULL_RGB
 camera-mesh-backdrop.spv mesh.vert -DWINDOW_BACKDROP -DPLANAR_DRAW -DLAYER_DRAW -DHAS_CAMERA
 camera-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_CAMERA
+rgb-camera-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_CAMERA -DRGB_ONLY
+full-rgb-camera-window-backdrop.spv layer.frag -DWINDOW_BACKDROP -DPLANAR_DRAW -DTEXTURE_INPUT -DHAS_CAMERA -DRGB_ONLY -DFULL_RGB
 window.spv layer.frag -DTEXTURE_INPUT
 flat-window.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DCONSTANT_COLOUR
 planar-band-mesh.spv mesh.vert -DLAYER_DRAW -DPLANAR_DRAW -DDEPTH_BAND
@@ -42,3 +48,5 @@ band-window.spv layer.frag -DTEXTURE_INPUT -DHAS_DEPTH -DDEPTH_BAND
 band-glass.spv layer.frag -DHAS_DEPTH -DDEPTH_BAND
 projection.spv layer.frag -DTEXTURE_INPUT -DPROJECTION_DRAW
 rank-projection.spv layer.frag -DTEXTURE_INPUT -DCHECK_RANK -DHAS_DEPTH -DPROJECTION_DRAW
+rank-flat-rgb.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DFLAT_RANK -DCHECK_RANK
+rank-flat-glass.spv layer.frag -DFLAT_WINDOW -DFLAT_RANK -DCHECK_RANK

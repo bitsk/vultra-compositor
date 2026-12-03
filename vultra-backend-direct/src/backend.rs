@@ -84,6 +84,7 @@ pub struct Backend {
     next: AetherUniformBlock,
     changed: Instant,
     pub dim_environment: Option<bool>,
+    stationary_anchor: Option<([Pose; 2], i64)>,
     pub last_head: Option<([f32; 3], [f32; 4])>,
     still_glass: BTreeMap<String, (Frame, Instant)>,
     pub frames: u64,
@@ -219,6 +220,7 @@ impl Backend {
             next: initial,
             changed: Instant::now(),
             dim_environment: None,
+            stationary_anchor: None,
             last_head: None,
             still_glass: BTreeMap::new(),
             frames: 0,
@@ -751,7 +753,12 @@ impl Backend {
             });
             // A full-frame probe goes on the display queue. Run it only after
             // motion settles, at most once per second between completed jobs.
-            let refresh_estimate = self.job.is_none() && self.scene_ready
+            let anchor = self.stationary_anchor.get_or_insert((poses, latch_ns));
+            if !crate::atw::poses_near(&anchor.0, &poses, 0.10, 0.0003) {
+                *anchor = (poses, latch_ns);
+            }
+            let refresh_estimate = latch_ns - anchor.1 >= 500_000_000
+                && self.job.is_none() && self.scene_ready
                 && projections.is_none() && !camera_selected
                 && mature.is_some_and(|(old, _)| old.near(&poses, 0.10, 0.0003))
                 && latch_ns - self.last_native_latch >= 1_000_000_000;
@@ -826,6 +833,16 @@ impl Backend {
                 if produce {
                     let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
                         .clamp(2, 24) as u32;
+                    // A previous source is already one job old when its
+                    // successor starts. Keep both jobs inside the history age
+                    // bound while reserving scan time for original-focus ATW.
+                    let count = if !video && projections.is_none() && !camera_selected
+                        && full_cost > physical * 3 / 2 {
+                        let age_limit = (250_000_000 / physical.max(1)).clamp(2, 24) as u32;
+                        ((count * 3).div_ceil(2)).min(age_limit)
+                    } else {
+                        count
+                    };
                     let count = if projections.is_some() {
                         self.projection_budget.band_count(physical).max(count)
                     } else {
@@ -960,6 +977,7 @@ impl Backend {
             // Present a clear panel during tracking loss. A later valid pose must
             // still pass the original age, position, orientation and focus checks.
             // Retired images remain immutable across a missed tracker packet.
+            self.stationary_anchor = None;
             self.last_head = None;
             (crate::VisibilityStats::default(), None)
         };
@@ -1088,7 +1106,7 @@ impl Backend {
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} full_rgb_windows={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
             u8::from(immersive),
             u8::from(immersive && !pure),
@@ -1113,6 +1131,7 @@ impl Backend {
             stats.generic_windows,
             stats.planar_windows,
             stats.opaque_cores,
+            stats.full_rgb_windows,
             stats.culled_scissor_pixels,
             stats.opaque_colour_pixels,
             stats.constant_field_pixels,

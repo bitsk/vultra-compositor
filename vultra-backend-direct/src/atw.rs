@@ -53,20 +53,23 @@ impl Source {
     // Rotation-only history cannot fill disocclusions caused by translation.
     // Restrict reuse to short measured excursions from the actual rendered eyes.
     pub fn near(&self, poses: &[Pose; 2], rotation_degrees: f32, distance_m: f32) -> bool {
-        let max_sine = (0.5 * rotation_degrees.to_radians()).sin();
-        self.poses.iter().zip(poses).all(|(a, b)| {
-            let q = relative(a.rotation, b.rotation);
-            let shift = a
-                .position
-                .iter()
-                .zip(b.position)
-                .map(|(x, y)| (x - y) * (x - y))
-                .sum::<f32>();
-            q[..3].iter().map(|x| x * x).sum::<f32>() <= max_sine * max_sine
-                && shift <= distance_m * distance_m
-        })
+        poses_near(&self.poses, poses, rotation_degrees, distance_m)
     }
+}
 
+pub(super) fn poses_near(reference: &[Pose; 2], poses: &[Pose; 2], rotation_degrees: f32, distance_m: f32) -> bool {
+    let max_sine = (0.5 * rotation_degrees.to_radians()).sin();
+    reference.iter().zip(poses).all(|(a, b)| {
+        let q = relative(a.rotation, b.rotation);
+        let shift = a
+            .position
+            .iter()
+            .zip(b.position)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>();
+        q[..3].iter().map(|x| x * x).sum::<f32>() <= max_sine * max_sine
+            && shift <= distance_m * distance_m
+    })
 }
 
 /// Compare the cyclopean neck pivots so the rotated eye offsets, including
