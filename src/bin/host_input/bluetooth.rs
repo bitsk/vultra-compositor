@@ -60,7 +60,7 @@ fn discover(devices: &mut BTreeMap<PathBuf, Device>) -> io::Result<()> {
             Ok(fd) => {
                 devices.insert(path, Device { fd, dropped: false });
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {}
             Err(e) => return Err(e),
         }
     }
@@ -284,3 +284,7 @@ impl Drop for Seat {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+#[path = "bluetooth_test.rs"]
+mod tests;
