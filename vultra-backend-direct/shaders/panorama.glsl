@@ -47,7 +47,20 @@ vec2 polar_uv(vec3 ray) {
     vec3 n=normalize(ray);
     return vec2(longitude(n.x,-n.z)*(1./6.28318530718),colatitude(n.y)*(1./3.14159265359));
 }
-vec3 panorama_rgb(vec3 red, vec3 green, vec3 blue) {
+struct SkyFootprint {
+    vec2 uv, dx, dy;
+};
+struct PanoramaFootprint {
+    SkyFootprint r, g, b;
+};
+SkyFootprint sky_footprint(vec2 uv) {
+    vec2 dx=dFdx(uv), dy=dFdy(uv);
+    // Use the short signed angular arc across either longitude chart cut.
+    dx.x-=round(dx.x);
+    dy.x-=round(dy.x);
+    return SkyFootprint(uv,dx,dy);
+}
+PanoramaFootprint panorama_footprint(vec3 red, vec3 green, vec3 blue) {
     const float pi=3.14159265359;
     float h2=dot(green.xz,green.xz);
     vec2 r,g,b;
@@ -69,8 +82,12 @@ vec3 panorama_rgb(vec3 red, vec3 green, vec3 blue) {
         b=g+chromatic_offset.zw;
     }
     float yaw=.5+scene.settings.w/(2.*pi);
-    return vec3(textureLod(background_source,r+vec2(yaw,0.),0.).r,
-                textureLod(background_source,g+vec2(yaw,0.),0.).g,
-                textureLod(background_source,b+vec2(yaw,0.),0.).b);
+    vec2 offset=vec2(yaw,0.);
+    return PanoramaFootprint(sky_footprint(r+offset),sky_footprint(g+offset),sky_footprint(b+offset));
+}
+vec3 panorama_rgb(PanoramaFootprint f) {
+    return vec3(textureGrad(background_source,f.r.uv,f.r.dx,f.r.dy).r,
+                textureGrad(background_source,f.g.uv,f.g.dx,f.g.dy).g,
+                textureGrad(background_source,f.b.uv,f.b.dx,f.b.dy).b);
 }
 #endif

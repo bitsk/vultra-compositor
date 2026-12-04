@@ -22,6 +22,7 @@ bool inside_lens(vec2 optical) {
 
 layout(push_constant) uniform Eye { vec4 rotation, origin, fov, panel_rotation; ivec4 draw; } eye;
 #ifdef HAS_PANORAMA
+layout(location=12) flat in int sky_chart;
 // Angular projection uses green and the interpolated chromatic offsets. Only
 // the polar cap needs world rays reconstructed at the red and blue lens UVs.
 vec3 calibrated_ray(vec2 uv) {
@@ -41,12 +42,25 @@ void main() {
         inside_lens(red_blue_uv.zw) ? camera_colour(2,blue_ray) : 0., alpha);
 #elif defined(HAS_PANORAMA)
     bvec3 coverage=bvec3(inside_lens(red_blue_uv.xy),inside_lens(green_uv),inside_lens(red_blue_uv.zw));
-    vec3 colour=vec3(0.);
-    if (any(coverage)) {
-        colour=panorama_rgb(vec3(0.),green_ray,vec3(0.));
-        colour=mix(vec3(0.),mix(sky_radiance,colour,scene.settings.y),coverage);
+    vec3 colour;
+    if (sky_chart != 0) {
+        // This chart is continuous across all four hardware derivative lanes.
+        // U may extend outside [0,1]; repeat addressing resolves it after LOD.
+        float lon=(sky_chart == 2 ? angular_g.y : angular_g.x)/radial_g.x;
+        float h2=dot(green_ray.xz,green_ray.xz);
+        float lat=angular_g.z/angular_g.w+(h2-radial_g.x*radial_g.x)*radial_g.y;
+        vec2 g=vec2(lon,lat);
+        vec2 offset=vec2(.5+scene.settings.w/6.28318530718,0.);
+        colour=vec3(texture(background_source,g+chromatic_offset.xy+offset).r,
+                    texture(background_source,g+offset).g,
+                    texture(background_source,g+chromatic_offset.zw+offset).b);
+    } else {
+        // Singular cap or an unsupported coarse calibration. This path
+        // retains its per-channel direction projection and short-arc slopes.
+        PanoramaFootprint footprint=panorama_footprint(vec3(0.),green_ray,vec3(0.));
+        colour=any(coverage) ? panorama_rgb(footprint) : vec3(0.);
     }
-    out_color=vec4(colour,alpha);
+    out_color=vec4(mix(vec3(0.),mix(sky_radiance,colour,scene.settings.y),coverage),alpha);
 #else
     out_color=vec4(
         inside_lens(red_blue_uv.xy) ? sky_radiance.r : 0.,

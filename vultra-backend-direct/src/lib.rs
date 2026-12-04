@@ -602,6 +602,7 @@ pub struct DirectRenderer {
     vertices: Buffer,
     indices: Buffer,
     grids: [OpticalGrid; 2],
+    panorama_uv_step: [[f32; 2]; 2],
     scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
     columns: Option<optical_columns::Columns>,
@@ -681,6 +682,22 @@ impl DirectRenderer {
         atw: bool,
     ) -> Result<Self> {
         let (grids, mut packed) = OpticalGrid::calibrate(vertices, indices, optics)?;
+        // Upper bounds on the separation in optical UV of any two vertices in
+        // a single nondegenerate calibration triangle. Include the original
+        // untrimmed panel ranges, which the full-screen sky can address.
+        let panorama_uv_step = optics.map(|(first, count, _)| {
+            let mut step = [0.0_f32; 2];
+            for tri in indices[first as usize..(first + count) as usize].windows(3) {
+                if tri[0] == tri[1] || tri[0] == tri[2] || tri[1] == tri[2] {
+                    continue;
+                }
+                for (axis, max_step) in step.iter_mut().enumerate() {
+                    let uv = |i: usize| vertices[tri[i] as usize][4 + axis];
+                    *max_step = max_step.max(uv(0).max(uv(1)).max(uv(2)) - uv(0).min(uv(1)).min(uv(2)));
+                }
+            }
+            step
+        });
         let panel_ranges = if render_passes[0] != vk::RenderPass::null()
             && optics.iter().all(|&(first, count, rot)| {
                 optical_indices::covers_viewport(
@@ -756,6 +773,7 @@ impl DirectRenderer {
             vertices,
             indices,
             grids,
+            panorama_uv_step,
             scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
@@ -1446,6 +1464,12 @@ impl DirectRenderer {
                 // viewport per eye. A density-map pass patches viewport state
                 // in every GMEM bin whenever a draw changes that state.
                 let mut params = d.params;
+                if pipeline == 1 {
+                    let [du, dv] = self.panorama_uv_step[eye_index];
+                    let [left, right, up, down] = eye.fov;
+                    // A rotation preserves this upper bound in world-ray space.
+                    params[1] = i32::from((du * (right-left)).hypot(dv * (down-up)) <= 0.10);
+                }
                 if uniform_triangle { params[1] = -2; }
                 params[2] = i32::from_ne_bytes(z.to_ne_bytes());
                 device.cmd_push_constants(cmd, layout, stages, 64, bytes(&params));

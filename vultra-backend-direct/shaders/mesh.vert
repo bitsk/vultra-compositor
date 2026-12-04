@@ -32,6 +32,9 @@ layout(location=8) out vec3 backdrop_b;
 layout(location=9) out vec4 angular_g;
 layout(location=10) out vec4 chromatic_offset;
 layout(location=11) out vec2 radial_g;
+#ifndef WINDOW_BACKDROP
+layout(location=12) flat out int sky_chart;
+#endif
 // Interpolating angle times radius gives the angle of the interpolated
 // direction through second order. Two longitude charts put each cut behind
 // the other chart's selected hemisphere.
@@ -126,6 +129,14 @@ void main() {
     blue_ray = world_ray(green_blue.zw);
 #ifdef HAS_PANORAMA
     angular_g=angular(green_ray,radial_g);
+#ifndef WINDOW_BACKDROP
+    // The whole triangle uses the provoking vertex's chart. With world-ray
+    // diameter <= .1 and lengths >= 1, h0 >= .4*len0 proves that every
+    // interpolated ray satisfies h >= .25*interpolated_length. The selected
+    // half-plane's cut cannot intersect the triangle: near z=0, |x| > .38.
+    sky_chart = eye.draw.y != 0 && radial_g.x >= .4*angular_g.w
+              ? (green_ray.z > 0. ? 2 : 1) : 0;
+#endif
     chromatic_offset=vec4(chromatic_arc(red_ray,green_ray,radial_g.x),
                           chromatic_arc(blue_ray,green_ray,radial_g.x));
 #endif

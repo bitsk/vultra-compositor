@@ -264,6 +264,9 @@ vec2 field_channel(int c, vec3 plane, vec2 optical) {
 #endif
 
 void main() {
+#if defined(WINDOW_BACKDROP) && defined(HAS_PANORAMA)
+    PanoramaFootprint sky_footprint_rgb=panorama_footprint(backdrop_r,backdrop_g,backdrop_b);
+#endif
 #ifdef WINDOW_BACKDROP
 #ifdef FULL_RGB
     vec2 r = field_channel(0,red_ray,red_blue_uv.xy);
@@ -372,7 +375,7 @@ void main() {
         bvec3(inside_optical(red_blue_uv.xy),inside_optical(green_uv),inside_optical(red_blue_uv.zw)));
     vec3 result=vec3(r.x,g.x,b.x);
     if(any(greaterThan(uncovered,vec3(0.)))) {
-        vec3 pano=panorama_rgb(backdrop_r,backdrop_g,backdrop_b);
+        vec3 pano=panorama_rgb(sky_footprint_rgb);
         result+=uncovered*mix(sky_radiance,pano,scene.settings.y);
     }
     colour=vec4(result,alpha);
