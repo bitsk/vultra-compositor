@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen34) unstable; urgency=medium
+
+  * Filter panoramic mips using independent calibrated RGB footprints.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 20:41:01 +0800
+
 xr-shell (0.3.28+lumen33) unstable; urgency=medium
 
   * Reuse desktop scene plans and clip opaque optical work before drawing.
