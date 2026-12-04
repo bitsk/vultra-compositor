@@ -139,6 +139,7 @@ pub struct Display {
     controller_target: unsafe extern "C" fn(Handle, u32) -> vk::Framebuffer,
     overwrite: unsafe extern "C" fn(Handle, u32, *mut vk::RenderPass, *mut vk::Framebuffer) -> i32,
     begin: Begin,
+    prepare_latch: unsafe extern "C" fn(Handle) -> i32,
     latch: Latch,
     present: Present,
     drain: Drain,
@@ -178,6 +179,7 @@ impl Display {
             let controller_target = *lib.get(b"vultra_direct_controller_target\0")?;
             let overwrite = *lib.get(b"vultra_direct_overwrite_target\0")?;
             let begin = *lib.get(b"vultra_direct_begin\0")?;
+            let prepare_latch = *lib.get(b"vultra_direct_prepare_latch\0")?;
             let latch = *lib.get(b"vultra_direct_latch\0")?;
             let present = *lib.get(b"vultra_direct_present\0")?;
             let drain = *lib.get(b"vultra_direct_drain\0")?;
@@ -230,6 +232,7 @@ impl Display {
                 controller_target,
                 overwrite,
                 begin,
+                prepare_latch,
                 latch,
                 present,
                 drain,
@@ -475,6 +478,7 @@ impl Display {
 
     pub fn latch(&self) -> Result<(u32, Option<[Pose; 2]>)> {
         if let Some(rx) = self.replay.get() {
+            unsafe { check((self.prepare_latch)(self.handle), "late replay pose latch")? };
             let mut rx = rx.borrow_mut();
             let now = vultra_compositor::timeline::now() as u64;
             let Some(s) = rx.latest(now, |p| p.valid())? else {
