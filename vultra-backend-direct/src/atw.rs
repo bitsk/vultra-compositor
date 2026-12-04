@@ -74,7 +74,7 @@ pub(super) fn poses_near(reference: &[Pose; 2], poses: &[Pose; 2], rotation_degr
 
 /// Compare the cyclopean neck pivots so the rotated eye offsets, including
 /// half the IPD, do not look like translational disocclusion.
-pub(super) fn within_turn(previous: &[Pose; 2], current: &[Pose; 2]) -> bool {
+pub(super) fn turn_delta(previous: &[Pose; 2], current: &[Pose; 2]) -> (f32, f32) {
     fn pivot(eyes: &[Pose; 2]) -> [f32; 3] {
         let [x, y, z, w] = eyes[0].rotation;
         let back = [
@@ -85,14 +85,120 @@ pub(super) fn within_turn(previous: &[Pose; 2], current: &[Pose; 2]) -> bool {
         std::array::from_fn(|i| (eyes[0].position[i] + eyes[1].position[i]) * 0.5 + 0.10 * back[i])
     }
     let turn = relative(previous[0].rotation, current[0].rotation);
-    let pivot_shift = pivot(previous).into_iter().zip(pivot(current))
-        .map(|(a, b)| (a - b).powi(2)).sum::<f32>();
-    turn[3].abs() >= 12_f32.to_radians().cos() && pivot_shift <= 0.025_f32.powi(2)
+    let pivot_shift = pivot(previous)
+        .into_iter()
+        .zip(pivot(current))
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f32>();
+    (
+        2. * turn[3].abs().min(1.).acos().to_degrees(),
+        pivot_shift.sqrt(),
+    )
+}
+
+pub(super) const AGE: u32 = 1;
+pub(super) const ANGLE: u32 = 2;
+pub(super) const PIVOT: u32 = 4;
+pub(super) const FOCUS: u32 = 8;
+pub(super) const CAMERA: u32 = 16;
+pub(super) const VIDEO: u32 = 32;
+pub(super) const NO_MATURE: u32 = 64;
+pub(super) const REFRESH: u32 = 128;
+pub(super) const READBACK: u32 = 256;
+pub(super) const SESSION: u32 = 512;
+
+// A new native scan can refresh the ring while a partially written scene
+// keeps its target and input leases. A change of content ownership or
+// expired camera/video invalidates that job independently of head motion.
+pub(super) fn compatible_job(reasons: u32) -> bool {
+    reasons & (FOCUS | CAMERA | VIDEO | SESSION) == 0
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HistoryMotion {
+    pub age: i64,
+    pub angle: f32,
+    pub pivot: f32,
+}
+impl HistoryMotion {
+    pub fn refresh(self) -> bool {
+        self.age >= 250_000_000 || self.angle >= 10. || self.pivot >= 0.012
+    }
+    pub fn reject(self) -> u32 {
+        AGE * u32::from(self.age >= 600_000_000)
+            | ANGLE * u32::from(self.angle > 24.)
+            | PIVOT * u32::from(self.pivot > 0.025)
+    }
+    pub fn keep_in_flight(self, mask: u32, pending: bool, fits: bool) -> bool {
+        pending
+            && !fits
+            && mask & !(AGE | ANGLE | PIVOT) == 0
+            && self.age < 1_200_000_000
+            && self.angle <= 45.
+            && self.pivot <= 0.08
+    }
+}
+pub(super) fn within_turn(previous: &[Pose; 2], current: &[Pose; 2]) -> bool {
+    let (angle, pivot) = turn_delta(previous, current);
+    angle <= 24. && pivot <= 0.025
 }
 
 #[cfg(test)]
 mod neck_tests {
     use super::*;
+
+    #[test]
+    fn fast_entry_finishes_all_bands_and_waits_for_retirement() {
+        let mut completed_bands = 0;
+        let mut emergency = 0;
+        // 18 strips plus two frames waiting for their fence, 150 degrees/s,
+        // an independent 4 cm translation and an already expensive desktop.
+        for scan in 1..=20 {
+            let motion = HistoryMotion {
+                age: 250_000_000 + scan * 13_888_888,
+                angle: scan as f32 * 150. / 72.,
+                pivot: 0.04 * scan as f32 / 20.,
+            };
+            let mask = motion.reject();
+            assert!(motion.refresh());
+            let in_job = completed_bands < 18;
+            let awaiting_copy = !in_job;
+            assert!(mask == 0 || motion.keep_in_flight(mask, in_job || awaiting_copy, false));
+            emergency += usize::from(mask != 0);
+            completed_bands += usize::from(in_job);
+        }
+        assert_eq!(completed_bands, 18);
+        assert!(emergency > 0);
+        let motion = HistoryMotion {
+            age: 700_000_000,
+            angle: 34.,
+            pivot: 0.04,
+        };
+        for hard in [CAMERA, SESSION, FOCUS, READBACK, VIDEO, NO_MATURE] {
+            assert!(!motion.keep_in_flight(motion.reject() | hard, true, false));
+        }
+        assert!(
+            !HistoryMotion {
+                age: 1_200_000_000,
+                ..motion
+            }
+            .keep_in_flight(AGE, true, false)
+        );
+    }
+
+    #[test]
+    fn emergency_native_preserves_partial_job_on_large_turn() {
+        let motion = HistoryMotion {
+            age: 320_000_000,
+            angle: 48.,
+            pivot: 0.04,
+        };
+        assert!(!motion.keep_in_flight(motion.reject(), true, false));
+        assert!(compatible_job(motion.reject()));
+        for reason in [FOCUS, CAMERA, VIDEO, SESSION] {
+            assert!(!compatible_job(motion.reject() | reason));
+        }
+    }
 
     #[test]
     fn neck_turn_reuses_history_while_translation_and_large_disocclusions_do_not() {
@@ -533,13 +639,45 @@ impl Atw {
     pub fn latest_submitted_source(&self) -> Option<Source> {
         self.images.iter().filter_map(|image| image.source).max_by_key(|source| source.frame)
     }
-    pub fn reserve(&mut self, scanning: i64) {
-        // Never overwrite the only mature image currently being scanned.
-        if self.images[self.next]
-            .source
-            .is_some_and(|s| s.frame == scanning)
-        {
-            self.next = (self.next + 1) % self.images.len();
+    pub fn history_pending(&self, completed: i64) -> bool {
+        self.images
+            .iter()
+            .any(|image| image.source.is_some() && image.ready_after > completed)
+    }
+    pub fn writable_target(&self, scanning: i64, completed: i64) -> Option<usize> {
+        // Start recording the successor while the last strip retires. Never
+        // recycle the current scan or the just-published, unretired history.
+        (0..self.images.len()).map(|i| (self.next + i) % self.images.len()).find(|&i| {
+            let h = &self.images[i];
+            h.source.is_none_or(|s| s.frame != scanning && h.ready_after <= completed)
+        })
+    }
+    pub fn reserve(&mut self, target: usize) { self.next = target; }
+    pub fn copy_native(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        panel: vk::Image,
+        source: Source,
+        frame: i64,
+        rect: vk::Rect2D,
+        preserve_job: bool,
+        mature: Option<i64>,
+    ) {
+        let reserved = self.next;
+        if preserve_job {
+            // Three images: the unfinished strip target, the displayed source,
+            // and a scratch image. Queue ordering protects outstanding reads.
+            self.next = (0..self.images.len())
+                .filter(|&i| i != reserved)
+                .min_by_key(|&i| {
+                    let id = self.images[i].source.map(|s| s.frame);
+                    (id.is_some() && id == mature, id)
+                })
+                .expect("native history ring");
+        }
+        self.copy(cmd, panel, source, frame, rect, true);
+        if preserve_job {
+            self.next = reserved;
         }
     }
     pub fn copy(

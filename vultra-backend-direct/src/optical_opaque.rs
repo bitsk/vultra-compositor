@@ -10,21 +10,22 @@ use ash::vk;
 pub(super) fn proofs(
     draws: &[OpticalDraw],
     covers: &[(usize, vk::Rect2D)],
-) -> Vec<(vk::DescriptorSet, vk::Rect2D)> {
+) -> Vec<(vk::DescriptorSet, i32, vk::Rect2D)> {
     covers
         .iter()
         .filter_map(|&(i, rect)| {
             let d = draws[i];
-            (matches!(d.pipeline, 10 | 22) && d.core.is_none()).then_some((d.set, rect))
+            (matches!(d.pipeline, 10 | 22 | 38) && d.core.is_none()).then_some((d.set, d.params[1], rect))
         })
         .collect()
 }
 
 pub(super) fn specialize(
     draws: &mut Vec<OpticalDraw>,
-    proofs: &[(vk::DescriptorSet, vk::Rect2D)],
+    proofs: &[(vk::DescriptorSet, i32, vk::Rect2D)],
     eye: &Eye,
     rows: Option<&PanelRows>,
+    clip: Option<vk::Rect2D>,
     stats: &mut VisibilityStats,
 ) {
     if proofs.is_empty() {
@@ -32,10 +33,14 @@ pub(super) fn specialize(
     }
     let mut result = Vec::with_capacity(draws.len() + proofs.len() * 4);
     for d in draws.drain(..) {
+        if !matches!(d.pipeline, 10 | 22 | 38) || d.core.is_some() {
+            result.push(d);
+            continue;
+        }
         let inner = proofs
             .iter()
-            .find(|(set, _)| *set == d.set)
-            .and_then(|(_, rect)| intersect_scissor(d.scissor, *rect));
+            .find(|(set, part, _)| *set == d.set && *part == d.params[1])
+            .and_then(|(_, _, rect)| intersect_scissor(d.scissor, *rect));
         let Some(inner) =
             inner.filter(|r| u64::from(r.extent.width) * u64::from(r.extent.height) >= 65536)
         else {
@@ -46,10 +51,12 @@ pub(super) fn specialize(
             .map(|s| (s, d.pipeline))
             .chain(std::iter::once((
                 inner,
-                if d.pipeline == 22 { 27 } else { 28 },
+                if d.pipeline == 10 { 28 } else { 27 },
             )));
         stats.submitted_indices -= u64::from(d.count);
-        stats.opaque_colour_pixels += u64::from(inner.extent.width) * u64::from(inner.extent.height);
+        if let Some(r) = clip.map_or(Some(inner), |clip| intersect_scissor(inner, clip)) {
+            stats.opaque_colour_pixels += u64::from(r.extent.width) * u64::from(r.extent.height);
+        }
         let mut pieces = 0;
         for (scissor, pipeline) in parts {
             let (first, count) = rows
@@ -67,8 +74,9 @@ pub(super) fn specialize(
             pieces += 1;
         }
         stats.optical_draws += pieces - 1;
-        stats.ordered_draws += pieces - 1;
-        stats.planar_windows += pieces - 1;
+        let added_ordered = if d.pipeline == 38 { 1 } else { pieces - 1 };
+        stats.ordered_draws += added_ordered;
+        stats.planar_windows += added_ordered;
     }
     *draws = result;
 }

@@ -23,11 +23,17 @@ void main() {
     vec2 base=gl_FragCoord.xy*step_uv;
     vec2 lo=warp.eye_rect.xy+.5*step_uv;
     vec2 hi=warp.eye_rect.xy+warp.eye_rect.zw-.5*step_uv;
-    vec3 source=vec3(textureLod(history,clamp(base+red_uv,lo,hi),0.).r,
-                     textureLod(history,clamp(base+green_uv,lo,hi),0.).g,
-                     textureLod(history,clamp(base+blue_uv,lo,hi),0.).b);
-    if (any(lessThan(coverage,vec3(0.)))) {
-        for (int c=0;c<3;c++) if (coverage[c]<0.) source[c]=visible_sky(c,lens_uv[c]);
+    vec3 source;
+    if (all(greaterThanEqual(coverage,vec3(0.)))) {
+        source=vec3(textureLod(history,clamp(base+red_uv,lo,hi),0.).r,
+                    textureLod(history,clamp(base+green_uv,lo,hi),0.).g,
+                    textureLod(history,clamp(base+blue_uv,lo,hi),0.).b);
+    } else {
+        vec2 offsets[3]=vec2[3](red_uv,green_uv,blue_uv);
+        for (int c=0;c<3;c++) {
+            source[c]=coverage[c]<0. ? visible_sky(c,lens_uv[c])
+                : textureLod(history,clamp(base+offsets[c],lo,hi),0.)[c];
+        }
     }
     colour=vec4(source,1.);
 }

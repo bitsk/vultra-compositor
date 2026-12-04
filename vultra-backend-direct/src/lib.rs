@@ -15,7 +15,7 @@ pub use native::{ControllerRay, Display};
 mod optical_tiles;
 pub use optical_indices::OpticalIndices;
 mod projection;
-mod projection_budget;
+mod band_budget;
 mod qsp1;
 mod scene;
 mod static_islands;
@@ -72,7 +72,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 37]; 2],
+    pipelines: [[vk::Pipeline; 45]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -105,7 +105,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 37]; 2],
+            pipelines: [[vk::Pipeline::null(); 45]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -328,6 +328,14 @@ impl Graphics {
             (5, layer, fragment!("rank-glass.spv")),
             (29, layer, fragment!("rank-flat-rgb.spv")),
             (30, layer, fragment!("rank-flat-glass.spv")),
+            (43, layer, fragment!("desktop-flat.spv")),
+            (44, layer, fragment!("desktop-bsp.spv")),
+            (38, layer, fragment!("bsp-flat-rgb.spv")),
+            (39, layer, fragment!("bsp-flat-glass.spv")),
+            (40, layer, fragment!("bsp-rgb.spv")),
+            (41, layer, fragment!("bsp-glass.spv")),
+            (42, layer, fragment!("bsp-companion.spv")),
+            (37, shader!("flat-core-mesh.spv"), fragment!("flat-core.spv")),
             (27, shader!("flat-core-mesh.spv"), fragment!("flat-core.spv")),
             (28, shader!("opaque-core-mesh.spv"), fragment!("opaque-core.spv")),
             (25, layer, fragment!("body-only.spv")),
@@ -388,7 +396,7 @@ impl Graphics {
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28) {
+            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28 | 37) {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [
@@ -402,12 +410,12 @@ impl Graphics {
                 if writes_opacity { &dual_source } else { &background },
             );
             for (i, &pass) in render_passes.iter().enumerate() {
-                if pass == vk::RenderPass::null() || (i == 1 && slot == 16) {
+                if pass == vk::RenderPass::null() || (i == 1 && matches!(slot, 16 | 37)) {
                     continue;
                 }
                 let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(i == 0 && (slot < 15 || matches!(slot, 16 | 22 | 25..=28)))
-                    .depth_write_enable(i == 0 && slot == 16)
+                    .depth_test_enable(i == 0 && (slot < 15 || matches!(slot, 16 | 22 | 25..=30 | 37..=44)))
+                    .depth_write_enable(i == 0 && matches!(slot, 16 | 37))
                     .depth_compare_op(vk::CompareOp::LESS);
                 let info = vk::GraphicsPipelineCreateInfo::default()
                     .stages(&stages)
@@ -506,6 +514,7 @@ impl Slot {
 #[derive(Clone, Copy)]
 struct OpticalDraw {
     pipeline: usize,
+    desktop_rgba: bool,
     core: Option<(vk::Rect2D, u32, u32)>,
     set: vk::DescriptorSet,
     offset: u32,
@@ -523,11 +532,36 @@ struct DrawPlan {
     covers: [Vec<(usize, vk::Rect2D)>; 2],
 }
 
+impl DrawPlan {
+    fn band_work(&self, along_x: bool, extent: u32) -> [i64; band_budget::CELLS] {
+        let mut work = [1; band_budget::CELLS];
+        for draw in self.plans.iter().flatten() {
+            let s = draw.scissor;
+            let (start, width, cross) = if along_x {
+                (s.offset.x, s.extent.width, s.extent.height)
+            } else {
+                (s.offset.y, s.extent.height, s.extent.width)
+            };
+            let start = i64::from(start);
+            let end = start + i64::from(width);
+            for (i, cell) in work.iter_mut().enumerate() {
+                let edge = |index: usize| i64::from(extent) * index as i64 / band_budget::CELLS as i64;
+                let span = (end.min(edge(i+1)) - start.max(edge(i))).max(0);
+                *cell += span * i64::from(cross);
+            }
+        }
+        work
+    }
+}
+
 pub struct DirectRenderer {
     // A descriptor pool and its uniforms belong to one retired display slot.
     // A producer generation retains all scene inputs until its last strip.
     producer_plans: [Option<(i64, DrawPlan)>; SLOTS],
     producer_generation: Option<i64>,
+    native_probe: Option<i64>,
+    native_timers: Option<[vultra_compositor::gpu_timing::Timer; SLOTS]>,
+    native_samples: [Option<i64>; SLOTS],
     graphics: Graphics,
     vertices: Buffer,
     indices: Buffer,
@@ -678,6 +712,9 @@ impl DirectRenderer {
             producer_clip:None,warp_slots,
             producer_plans: Default::default(),
             producer_generation: None,
+            native_probe: None,
+            native_samples: [None; SLOTS],
+            native_timers: None,
             graphics,
             vertices,
             indices,
@@ -718,6 +755,12 @@ impl DirectRenderer {
     }
 
     pub(crate) fn retire(&mut self, slot: usize) -> Result<()> {
+        if let Some(frame) = self.native_samples[slot].take()
+            && let Some(timers) = &self.native_timers
+            && let Ok([sky, full]) = timers[slot].intervals(&mut [0; 3])
+        {
+            eprintln!("DIRECT_NATIVE_TIMING frame={frame} sky_pass_ns={sky:.0} full_pass_ns={full:.0} incremental_surfaces_ns={:.0}", full - sky);
+        }
         // Sets from the old recording can retain handles in unvisited bindings
         // when a projection or DMA-BUF disappears from the next scene.
         if let Some(w)=self.warp_slots.get(slot){
@@ -815,11 +858,7 @@ impl DirectRenderer {
         let mut covers: [Vec<(usize, vk::Rect2D)>; 2] = Default::default();
         for (eye_index, (eye, regions)) in eyes.iter().zip(regions).enumerate() {
             let area = eye.viewport;
-            let cores = self.graphics.pipelines[0][0] != vk::Pipeline::null()
-                && projections.is_none()
-                && regions.iter().all(|r| {
-                    r.ordered || companion::enclosing_halo(&r.surfaces).is_some()
-                });
+            let allow_cores = self.graphics.pipelines[0][0] != vk::Pipeline::null() && projections.is_none();
             let draws = &mut plans[eye_index];
             let grid = &self.grids[eye_index];
             let backdrop = projections.is_none()
@@ -857,6 +896,7 @@ impl DirectRenderer {
                 })?;
                 let (first, count) = grid.full_range();
                 draws.push(OpticalDraw {
+                    desktop_rgba: false,
                     pipeline,
                     core: None,
                     set,
@@ -897,12 +937,12 @@ impl DirectRenderer {
                     theme,
                     if backdrop { panorama } else { None },
                 )?;
-                if p == 0 && (!ranked || pair.is_some()) {
+                if p == 0 && (!ranked || pair.is_some() || region.plane_draws.is_some()) {
                     self.graphics.companions.project_faces(
                         &mut scene, eye, &region.surfaces, &region.bounds,
                     );
                 }
-                if self.scene_optimizations && p == 0 && ordered && !backdrop {
+                if self.scene_optimizations && p == 0 && (ordered || region.plane_draws.is_some()) && !backdrop {
                     for (i, surface) in region.surfaces.iter().enumerate() {
                         stats.constant_field_pixels += grid.certify_colour(&mut scene, i, eye, surface);
                     }
@@ -1048,7 +1088,14 @@ impl DirectRenderer {
                 }
                 stats.busiest_region = stats.busiest_region.max(n + p);
                 let mut draw = |i: usize, rank: i32| {
-                    let (scissor, first, count) = if i < n && !fused && !backdrop {
+                    let flat_piece = p == 0 && rank >= 1 << 28
+                        && region.surfaces[i].frame.curve == 0. && region.surfaces[i].volume_radius().is_none();
+                    let (scissor, first, count) = if flat_piece {
+                        let Some(frame) = optical_tiles::piece_frame(eye, &region.surfaces, i, rank) else {return};
+                        let Some((rect, first, count)) = grid.surface_mesh(eye, frame) else {return};
+                        let Some(rect) = intersect_scissor(rect, region.scissor) else {return};
+                        (rect, first, count)
+                    } else if i < n && !fused && !backdrop {
                         let Some(scissor) = scissors[i] else {
                             return;
                         };
@@ -1070,27 +1117,73 @@ impl DirectRenderer {
                     } else {
                         -1
                     };
-                    let params = [source as i32, rank, 0, mark];
-                    if self.scene_optimizations && p == 0 && ordered && rank < 0
-                        && matches!(pipelines[i], 4 | 10 | 22)
-                        && let Some(rect) = grid.solid_scissor(eye, &region.surfaces[i], scissor)
-                    {
+                    // Plain rank occupies four bits. The optional exclusion
+                    // mask leaves the Scene block and unpruned callers intact.
+                    let command = if ranked && p == 0 && pair.is_none() && (0..16).contains(&rank) {
+                        let exclude = ((1u32 << n) - 1) & !region.farther_masks[i];
+                        rank | ((exclude as i32) << 4)
+                    } else { rank };
+                    let params = [source as i32, command, 0, mark];
+                    let uncut = p == 0 && rank < 0 && (ordered || region.plane_draws.is_some());
+                    let pipeline = if uncut && ranked {
+                        let s = &region.surfaces[i];
+                        match (s.texture, s.effect) {
+                            (None, SurfaceEffect::Mesh { .. }) => 25,
+                            (Some(_), SurfaceEffect::None) if s.frame.curve == 0. && !s.glass_edge => 10,
+                            (Some(_), SurfaceEffect::None) if s.frame.curve == 0. && self.scene_optimizations => 22,
+                            (texture, _) => 3 + usize::from(texture.is_some()),
+                        }
+                    } else if p == 0 && rank >= 1 << 28 {
+                        let s = &region.surfaces[i];
+                        match (flat_piece, s.texture, s.effect) {
+                            (_, _, SurfaceEffect::Mesh { .. }) => 42,
+                            (true, Some(_), _) => 38,
+                            (true, None, _) => 39,
+                            (false, Some(_), _) => 40,
+                            (false, None, _) => 41,
+                        }
+                    } else { pipelines[i] };
+                    let solid = if self.scene_optimizations && uncut && matches!(pipeline, 4 | 10 | 22) {
+                        grid.solid_scissor(eye, &region.surfaces[i], scissor)
+                    } else if self.scene_optimizations && flat_piece && pipeline == 38 {
+                        let bounds = optical_tiles::piece_halfspaces(eye, &region.surfaces, i, rank);
+                        grid.solid_piece(eye, &region.surfaces[i], scissor, &bounds)
+                    } else {
+                        None
+                    };
+                    if let Some(frame) = self.native_probe && i < n {
+                        let s = &region.surfaces[i];
+                        eprintln!("DIRECT_COVER_PROBE frame={frame} eye={eye_index} pipeline={pipeline} rank={rank} scissor_px={} curve={} alpha={} texture={} effect={} solid_hint={} flat_piece={flat_piece} uncut={uncut} proof_px={}",
+                            u64::from(scissor.extent.width) * u64::from(scissor.extent.height),
+                            s.frame.curve, s.tint[3], s.texture.is_some(), !matches!(s.effect, SurfaceEffect::None),
+                            s.coverage.has_solid(), solid.map_or(0, |r| u64::from(r.extent.width)*u64::from(r.extent.height)));
+                    }
+                    if let Some(rect) = solid {
                         covers[eye_index].push((draws.len(), rect));
                     }
+                    // Preserve the native overwrite render pass and its optical
+                    // sampling grid when depth is optional. The certified colour
+                    // pipeline overwrites the same interior in that pass.
+                    let core = if allow_cores && uncut && pipeline == 22 && self.panel_ranges.is_none() {
+                        solid.filter(|r| u64::from(r.extent.width) * u64::from(r.extent.height) >= 65536)
+                            .map(|r| (r, first, count))
+                    } else if allow_cores && uncut && pipeline == 10
+                        && (region.surfaces[i].coverage.encoding == hyperspace_scene::coverage::SampleEncoding::Opaque
+                            || self.scene_optimizations && region.surfaces[i].coverage.has_solid())
+                        && region.surfaces[i].tint[3] == 1.
+                    {
+                        grid.opaque_core(eye, &region.surfaces[i], self.scene_optimizations)
+                            .and_then(|(rect, first, count)| intersect_scissor(rect, scissor).map(|r| (r, first, count)))
+                    } else {
+                        None
+                    };
+                    let desktop_rgba = i < n && region.surfaces[i].texture.is_some_and(|t| t.chroma.is_none())
+                        && region.surfaces[i].coverage.empty == [0; 2]
+                        && matches!(region.surfaces[i].effect, SurfaceEffect::None);
                     draws.push(OpticalDraw {
-                        pipeline: pipelines[i],
-                        core: if cores
-                            && pipelines[i] == 10
-                            && (region.surfaces[i].coverage.encoding
-                                == hyperspace_scene::coverage::SampleEncoding::Opaque
-                                || self.scene_optimizations
-                                    && region.surfaces[i].coverage.has_solid())
-                            && region.surfaces[i].tint[3] == 1.
-                        {
-                            grid.opaque_core(eye, &region.surfaces[i], self.scene_optimizations)
-                        } else {
-                            None
-                        },
+                        desktop_rgba,
+                        pipeline,
+                        core,
                         set: sets[i],
                         offset,
                         params,
@@ -1099,10 +1192,10 @@ impl DirectRenderer {
                         count,
                     });
                     stats.optical_draws += 1;
-                    stats.full_rgb_windows += usize::from(matches!(pipelines[i], 34..=36));
-                    stats.generic_windows += usize::from(pipelines[i] == 4);
-                    stats.planar_windows += usize::from(matches!(pipelines[i], 10 | 22));
-                    stats.ordered_draws += usize::from(!ranked || pair.is_some());
+                    stats.full_rgb_windows += usize::from(matches!(pipeline, 34..=36));
+                    stats.generic_windows += usize::from(pipeline == 4);
+                    stats.planar_windows += usize::from(matches!(pipeline, 10 | 22));
+                    stats.ordered_draws += usize::from(uncut || !ranked || pair.is_some());
                     stats.submitted_indices += u64::from(count);
                     stats.surface_pixels[eye_index] +=
                         u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
@@ -1111,6 +1204,10 @@ impl DirectRenderer {
                     draw(0, -1);
                 } else if let Some((halo, body)) = pair {
                     draw(halo, body as i32);
+                } else if p == 0 && let Some(plan) = &region.plane_draws {
+                    for &(i, partition) in plan {
+                        draw(i, partition);
+                    }
                 } else if p == 0 && n == 2 && ranked {
                     // Each channel of surface 0 lies on exactly one side of
                     // surface 1. Draw surface 1 once between the two halves.
@@ -1120,7 +1217,9 @@ impl DirectRenderer {
                 } else if ranked {
                     for rank in 0..n + p {
                         for i in 0..n + p {
-                            draw(i, rank as i32);
+                            if p != 0 || (region.rank_bounds[i].0..=region.rank_bounds[i].1).contains(&rank) {
+                                draw(i, rank as i32);
+                            }
                         }
                     }
                 } else if p == 1 {
@@ -1154,7 +1253,7 @@ impl DirectRenderer {
         projections: Option<&ProjectionFrame>,
         camera: Option<&qsp1::StereoCamera>,
         extent: vk::Extent2D,
-        begin: impl FnOnce(bool),
+        begin: impl Fn(bool),
     ) -> Result<VisibilityStats> {
         let plan = match (&self.producer_plans[slot], self.producer_generation) {
             (Some((cached, plan)), Some(generation)) if *cached == generation => plan.clone(),
@@ -1167,7 +1266,40 @@ impl DirectRenderer {
                 plan
             }
         };
-        let DrawPlan { mut stats, plans, camera_window, covers } = plan;
+        // A timestamp inside a Turnip GMEM pass sees only its last tile.
+        // Time a separate sky-only pass with the same clipped draw plan,
+        // then the entire original pass. Only the latter reaches scanout.
+        if let Some(frame) = self.native_probe
+            && self.native_timers.as_ref().is_some_and(|t| t[slot].enabled())
+            && plan.plans.iter().all(|draws| draws.first().is_some_and(|d| d.pipeline <= 2))
+        {
+            let timers = self.native_timers.as_mut().unwrap();
+            timers[slot].begin(cmd);
+            self.record_plan(cmd, eyes, extent, plan.clone(), &begin, true)?;
+            unsafe {
+                let d = &self.graphics.gpu.device;
+                d.cmd_end_render_pass(cmd);
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)], &[], &[]);
+            }
+            self.native_timers.as_ref().unwrap()[slot].mark(cmd, 1);
+            self.native_samples[slot] = Some(frame);
+        }
+        self.record_plan(cmd, eyes, extent, plan, &begin, false)
+    }
+
+    fn record_plan(&self, cmd: vk::CommandBuffer, eyes: &[Eye; 2], extent: vk::Extent2D,
+                   plan: DrawPlan, begin: &impl Fn(bool), sky_only: bool) -> Result<VisibilityStats> {
+        let DrawPlan { mut stats, mut plans, camera_window, covers } = plan;
+        if let Some(strip) = self.producer_clip {
+            for draw in plans.iter_mut().flatten() {
+                draw.core = draw.core.and_then(|(rect, first, count)| {
+                    Some((intersect_scissor(rect, strip)?, first, count))
+                });
+            }
+        }
         let device = &self.graphics.gpu.device;
         let layout = self.graphics.layout;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
@@ -1185,6 +1317,7 @@ impl DirectRenderer {
         });
         stats.overwrites_panel = panel_ranges.is_some();
         begin(stats.overwrites_panel);
+        let mut emitted_draws = 0;
         for (eye_index, (eye, mut draws)) in eyes.iter().zip(plans).enumerate() {
             let area = eye.viewport;
             if let Some(ranges) = panel_ranges {
@@ -1219,8 +1352,8 @@ impl DirectRenderer {
             if !covers[eye_index].is_empty() {
                 let rows = self.panel_ranges.as_ref().map(|r| &r[eye_index]);
                 let proofs = optical_opaque::proofs(&draws, &covers[eye_index]);
-                optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows, &mut stats);
-                optical_opaque::specialize(&mut draws, &proofs, eye, rows, &mut stats);
+                optical_occlusion::trim(&mut draws, &covers[eye_index], eye, eye_index, rows, self.producer_clip, &mut stats);
+                optical_opaque::specialize(&mut draws, &proofs, eye, rows, self.producer_clip, &mut stats);
             }
             let viewport = vk::Viewport {
                 x: area.offset.x as f32,
@@ -1237,17 +1370,22 @@ impl DirectRenderer {
             // A 16-bit depth code must distinguish each optical layer, including
             // the panel clear. Only ordered groups can use constant layer depth.
             let m = draws.len();
-            let emit = |d: &OpticalDraw, pipeline: usize, z: f32| unsafe {
+            let mut emit = |d: &OpticalDraw, pipeline: usize, z: f32| unsafe {
                 let clip=if let Some(region)=self.producer_clip {
-                    let Some(hit)=intersect_scissor(d.scissor,region) else{return}; hit
+                    let Some(hit)=intersect_scissor(d.scissor,region) else{return false}; hit
                 } else { d.scissor };
                 let pass_index = usize::from(
                     stats.overwrites_panel || self.graphics.pipelines[0][0] == vk::Pipeline::null(),
                 );
+                let shader = match (d.desktop_rgba, pipeline) {
+                    (true, 22) => 43,
+                    (true, 38) => 44,
+                    _ => pipeline,
+                };
                 device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.graphics.pipelines[pass_index][pipeline],
+                    self.graphics.pipelines[pass_index][shader],
                 );
                 device.cmd_bind_descriptor_sets(
                     cmd,
@@ -1276,32 +1414,35 @@ impl DirectRenderer {
                 }
                 if range.1 > 0 {
                     device.cmd_draw_indexed(cmd, range.1, 1, range.0, 0, 0);
+                    emitted_draws += 1;
                 }
+                range.1 > 0
             };
             let z = |i: usize| ((m - i) as f32 - 0.5) / (m + 1) as f32;
-            if panel_ranges.is_none() && m < u16::MAX as usize {
+            if !sky_only && panel_ranges.is_none() && m < u16::MAX as usize {
                 for (i, d) in draws.iter().enumerate().rev() {
                     if let Some((scissor, first, count)) = d.core {
-                        emit(
+                        let emitted = emit(
                             &OpticalDraw {
                                 scissor,
                                 first,
                                 count,
                                 ..*d
                             },
-                            16,
+                            if d.pipeline == 22 { 37 } else { 16 },
                             z(i),
                         );
-                        stats.opaque_cores += 1;
+                        stats.opaque_cores += usize::from(emitted);
                         stats.optical_draws += 1;
                         stats.submitted_indices += u64::from(count);
                     }
                 }
             }
             for (i, d) in draws.iter().enumerate() {
-                emit(d, d.pipeline, z(i));
+                if !sky_only || d.pipeline <= 2 { emit(d, d.pipeline, z(i)); }
             }
         }
+        stats.optical_draws = emitted_draws;
         Ok(stats)
     }
 }

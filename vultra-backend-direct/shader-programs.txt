@@ -48,5 +48,12 @@ band-window.spv layer.frag -DTEXTURE_INPUT -DHAS_DEPTH -DDEPTH_BAND
 band-glass.spv layer.frag -DHAS_DEPTH -DDEPTH_BAND
 projection.spv layer.frag -DTEXTURE_INPUT -DPROJECTION_DRAW
 rank-projection.spv layer.frag -DTEXTURE_INPUT -DCHECK_RANK -DHAS_DEPTH -DPROJECTION_DRAW
-rank-flat-rgb.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DFLAT_RANK -DCHECK_RANK
+rank-flat-rgb.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DFLAT_RANK -DCHECK_RANK -DCONSTANT_COLOUR
 rank-flat-glass.spv layer.frag -DFLAT_WINDOW -DFLAT_RANK -DCHECK_RANK
+bsp-flat-rgb.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DBSP_ONLY -DCONSTANT_COLOUR
+bsp-flat-glass.spv layer.frag -DPLAIN_GLASS -DFLAT_WINDOW -DBSP_ONLY
+bsp-rgb.spv layer.frag -DTEXTURE_INPUT -DBSP_ONLY
+bsp-glass.spv layer.frag -DPLAIN_GLASS -DBSP_ONLY
+bsp-companion.spv companion.frag -DBSP_ONLY
+desktop-flat.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DCONSTANT_COLOUR -DDESKTOP_RGBA
+desktop-bsp.spv layer.frag -DTEXTURE_INPUT -DFLAT_WINDOW -DBSP_ONLY -DCONSTANT_COLOUR -DDESKTOP_RGBA

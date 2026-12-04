@@ -21,6 +21,10 @@ pub struct Timer {
 }
 impl Timer {
     pub fn new(gpu: Rc<Gpu>) -> Self {
+        Self::with_enabled(gpu, std::env::var("XR_SHELL_GPU_TIMING").as_deref() == Ok("1"))
+    }
+
+    pub fn with_enabled(gpu: Rc<Gpu>, enabled: bool) -> Self {
         let mut timer = Self {
             gpu,
             pool: vk::QueryPool::null(),
@@ -29,7 +33,7 @@ impl Timer {
                 ..Default::default()
             },
         };
-        if std::env::var("XR_SHELL_GPU_TIMING").as_deref() != Ok("1") {
+        if !enabled {
             return timer;
         }
         unsafe {
@@ -90,25 +94,36 @@ impl Timer {
             );
         }
     }
+    pub fn enabled(&self) -> bool {
+        self.pool != vk::QueryPool::null()
+    }
+
+    /// Read exactly the timestamps written to a retired frame slot. No wait.
+    pub fn intervals<const N: usize>(&self, ticks: &mut [u64]) -> Result<[f64; N], vk::Result> {
+        if !self.enabled() {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        assert_eq!(ticks.len(), N + 1);
+        assert!(ticks.len() <= 5);
+        unsafe {
+            self.gpu.device.get_query_pool_results(
+                self.pool, 0, ticks, vk::QueryResultFlags::TYPE_64,
+            )?;
+        }
+        let mask = u64::MAX >> (64 - self.sample.valid_bits);
+        Ok(std::array::from_fn(|i| {
+            (ticks[i + 1].wrapping_sub(ticks[i]) & mask) as f64
+                * self.sample.timestamp_period_ns as f64
+        }))
+    }
     pub fn resolve(&mut self) {
         if self.pool == vk::QueryPool::null() {
             return;
         }
         let mut ticks = [0u64; 5];
-        match unsafe {
-            self.gpu.device.get_query_pool_results(
-                self.pool,
-                0,
-                &mut ticks,
-                vk::QueryResultFlags::TYPE_64,
-            )
-        } {
-            Ok(()) => {
-                let mask = u64::MAX >> (64 - self.sample.valid_bits);
-                self.sample.intervals_ns = Some(std::array::from_fn(|i| {
-                    (ticks[i + 1].wrapping_sub(ticks[i]) & mask) as f64
-                        * self.sample.timestamp_period_ns as f64
-                }));
+        match self.intervals(&mut ticks) {
+            Ok(intervals) => {
+                self.sample.intervals_ns = Some(intervals);
                 self.sample.status = "available".into();
             }
             Err(error) => {

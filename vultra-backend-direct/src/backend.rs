@@ -44,7 +44,7 @@ struct SceneJob {
     camera: Option<crate::qsp1::StereoCamera>,
     band: u32,
     count: u32,
-    edges: Option<Vec<u32>>,
+    edges: Vec<u32>,
 }
 
 pub struct Backend {
@@ -52,16 +52,20 @@ pub struct Backend {
     controllers: Option<crate::controllers::Controllers>,
     atlas: Option<crate::atw::OpticalAtlas>,
     pub controller_visuals: u8,
+    replay_native_trace: Option<std::path::PathBuf>,
     pub controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
     last_hand_mask: u8,
     replay_visuals: [Option<super::ControllerRay>; 2],
     atw: Option<Atw>,
     job: Option<SceneJob>,
-    projection_budget: crate::projection_budget::ProjectionBudget,
+    band_budget: crate::band_budget::BandBudget,
+    strip_timers: [vultra_compositor::gpu_timing::Timer; 2],
+    measured_strips: [Option<(i64, crate::band_budget::Strip)>; 2],
     capture: Option<crate::atw_capture::Capture>,
     focus_id: Option<String>,
     scene_ready: bool,
     last_native_latch: i64,
+    retire_recovery: bool,
     pub opaque_session: Option<u64>,
     pub overlay_session: Option<u64>,
     revision: u64,
@@ -109,6 +113,15 @@ fn panorama_slot(sky: Sky) -> Option<usize> {
 }
 
 impl Backend {
+    /// Force native frames only while the isolated pose stream is active.
+    pub fn measure_native_replay(&mut self, trace: std::path::PathBuf) {
+        self.replay_native_trace = Some(trace);
+        if std::env::var("XR_SHELL_GPU_TIMING").as_deref() == Ok("1") {
+            self.renderer.native_timers = Some(std::array::from_fn(|_|
+                vultra_compositor::gpu_timing::Timer::new(Rc::clone(&self.gpu))));
+        }
+    }
+
     pub fn new(
         display: Rc<Display>,
         panorama_path: Option<&std::path::Path>,
@@ -192,11 +205,15 @@ impl Backend {
             },
             controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0, replay_visuals: [None; 2],
             atw,
+            replay_native_trace: None,
             job: None,
-            projection_budget: Default::default(),
+            band_budget: Default::default(),
+            strip_timers: std::array::from_fn(|_| vultra_compositor::gpu_timing::Timer::with_enabled(Rc::clone(&gpu), display.atw)),
+            measured_strips: [None; 2],
             focus_id: None,
             scene_ready: true,
             last_native_latch: 0,
+            retire_recovery: false,
             opaque_session: None,
             overlay_session: None,
             revision: 0,
@@ -522,9 +539,21 @@ impl Backend {
         scene: &Scene,
         next_theme: AetherUniformBlock,
     ) -> Result<()> {
+        if std::mem::take(&mut self.retire_recovery) {
+            // An expensive native desktop recovery is already on the scan
+            // queue. Retire it before acquiring another scan and latching the
+            // next pose. This path never holds external projection images.
+            self.display.drain()?;
+        }
         let f = self.display.begin()?;
         let slot = f.slot as usize;
         self.renderer.retire(slot)?;
+        if let Some((frame, strip)) = self.measured_strips[slot].take()
+            && let Ok([producer, warp]) = self.strip_timers[slot].intervals(&mut [0; 3])
+        {
+            self.band_budget.measured(strip, producer as i64, warp as i64);
+            eprintln!("DIRECT_BAND_TIMING scan={frame} producer_ns={producer:.0} warp_ns={warp:.0}");
+        }
         if let Some(c) = &mut self.capture {
             c.retire(slot)?;
         }
@@ -554,6 +583,10 @@ impl Backend {
         let session = self.display.opaque_session();
         if self.opaque_session != session {
             if let Some(atw) = &mut self.atw { atw.invalidate(); }
+            self.job = None;
+            self.display.hold_inputs(false);
+            self.band_budget = Default::default();
+            self.measured_strips.fill(None);
             self.opaque_session = session;
         }
         let immersive = session.is_some();
@@ -698,7 +731,7 @@ impl Backend {
         if let Some(status) = &scan
             && status.gpu_valid != 0
         {
-            self.projection_budget.completed(status.completed_frame, status.completed_gpu_ns as i64);
+            self.band_budget.completed(status.completed_frame, status.completed_gpu_ns as i64);
         }
         let mature = self
             .atw
@@ -720,12 +753,16 @@ impl Backend {
         self.focus_id.hash(&mut identity);
         let focus_key = identity.finish();
         self.renderer.atw_focus = focus.and_then(|s| Some((s.frame, s.texture?.view)));
+        // Both A/B arms preheat the ordinary desktop. Force native frames
+        // only while the isolated runner owns its immutable trajectory.
+        let replay_native_scenes = self.replay_native_trace.as_ref().is_some_and(|trace| trace.is_file());
         let mut fresh = None;
         let mut copy_native_history = false;
         let mut warped = None;
         let mut reuse_fallback = false;
+        let mut reuse_reject_mask = crate::atw::NO_MATURE;
         let mut band_report = None;
-        let mut projection_band = None;
+        let mut timed_strip = None;
         let mut warp_stats = crate::atw::WarpStats::default();
         let (stats, companion) = if let Some(poses) = poses {
             let eyes = self.eyes(poses);
@@ -765,25 +802,50 @@ impl Backend {
             // The scene worker owns UI changes, not head motion. Its latest
             // immutable scene can be drawn natively from fresh 6DoF eye poses
             // while the next UI tick is still running.
-            let fits = immersive || self.atw.as_ref().is_none_or(|a| a.native_fits(physical, projections.is_some() || camera_selected));
+            let motion = mature.map(|(old, _)| {
+                let (angle, pivot) = crate::atw::turn_delta(&old.poses, &poses);
+                crate::atw::HistoryMotion {
+                    age: f.predicted_ns.saturating_sub(old.predicted),
+                    angle,
+                    pivot,
+                }
+            });
+            let fast_entry = motion.is_some_and(|m| m.age > 0 &&
+                (m.angle * 1e9 >= 60. * m.age as f32 || m.pivot * 1e9 >= 0.1 * m.age as f32));
+            // A retired sky-facing redraw cannot certify the next scan's
+            // cost during rapid entry into a multi-window desktop.
+            let changing_view = fast_entry && projections.is_none() && !camera_selected &&
+                surfaces.iter().filter(|s| s.texture.is_some()).take(2).count() == 2;
+            self.renderer.native_probe = (replay_native_scenes && self.renderer.native_timers.is_some()).then_some(f.id);
+            let fits = immersive || replay_native_scenes || !changing_view && self.atw.as_ref().is_none_or(|a| a.native_fits(physical, projections.is_some() || camera_selected));
             let waiting_for_scene = !self.scene_ready && !fits;
-            let produce = !refresh_estimate && self.job.is_none()
-                && self.scene_ready && !static_source && !fits;
-            // A static desktop may otherwise stay in warp indefinitely. Honour
-            // an explicit native readback at the next clean scene boundary.
+            let pending_history = scan.as_ref().is_some_and(|status| {
+                self.atw.as_ref().is_some_and(|atw| atw.history_pending(status.completed_frame))
+            });
+            let prefetch = motion.is_some_and(|m| m.refresh());
+            let writable = mature.and_then(|(source,_)| {
+                self.atw.as_ref()?.writable_target(source.frame, scan.as_ref()?.completed_frame)
+            });
+            let produce = !refresh_estimate && self.job.is_none() && writable.is_some()
+                && self.scene_ready && (!static_source || prefetch) && !fits;
             let native_readback = self.job.is_none() && capture_request.as_deref()
                 .is_some_and(|request| request.split_whitespace().next() == Some("scene"));
             let reuse = mature.filter(|(old, _)| {
-                !immersive && !native_readback && old.focus_key == focus_key
-                    && old.focus == focus.map(|s| s.frame)
-                    && (old.camera_until == 0 || old.camera_until > f.predicted_ns)
-                    && f.predicted_ns.saturating_sub(old.predicted) < 600_000_000
-                    && crate::atw::within_turn(&old.poses, &poses)
-                    && (!video || f.predicted_ns.saturating_sub(old.predicted) < 12 * physical)
-                    && !refresh_estimate && (static_source || self.job.is_some() || waiting_for_scene || produce)
+                use crate::atw::{CAMERA, FOCUS, READBACK, REFRESH, SESSION, VIDEO};
+                let motion = motion.expect("motion measured for mature source");
+                reuse_reject_mask = motion.reject()
+                    | (SESSION * u32::from(immersive))
+                    | (READBACK * u32::from(native_readback))
+                    | (FOCUS * u32::from(old.focus_key != focus_key || old.focus != focus.map(|s| s.frame)))
+                    | (CAMERA * u32::from(old.camera_until != 0 && old.camera_until <= f.predicted_ns))
+                    | (VIDEO * u32::from(video && motion.age >= 12 * physical))
+                    | (REFRESH * u32::from(refresh_estimate || replay_native_scenes));
+                let pending = self.job.is_some() || pending_history;
+                (reuse_reject_mask == 0 && (static_source || pending || waiting_for_scene || produce))
+                    || motion.keep_in_flight(reuse_reject_mask, pending || produce, fits)
             });
-            reuse_fallback = reuse.is_none() && mature.is_some()
-                && (self.job.is_some() || waiting_for_scene || produce);
+            reuse_fallback = !replay_native_scenes && reuse.is_none() && mature.is_some()
+                && (self.job.is_some() || pending_history || waiting_for_scene || produce);
             // A queued clean history can suppress a duplicate transfer, but
             // only a retired image returned by mature() can supply a warp.
             let same_history = |old: &crate::atw::Source| {
@@ -805,6 +867,9 @@ impl Backend {
             });
             copy_native_history = !immersive && self.atw.is_some() && reuse.is_none()
                 && !recent_history && !probing_with_history;
+            self.retire_recovery = reuse_fallback && copy_native_history && !immersive
+                && projections.is_none() && !camera_selected
+                && self.job.as_ref().is_none_or(|job| job.projections.is_none() && job.camera.is_none());
             let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
@@ -831,27 +896,26 @@ impl Backend {
             };
             let stats = if let Some((old, view)) = reuse {
                 if produce {
-                    let count = ((full_cost.saturating_mul(4) + physical - 1) / physical)
-                        .clamp(2, 24) as u32;
-                    // A previous source is already one job old when its
-                    // successor starts. Keep both jobs inside the history age
-                    // bound while reserving scan time for original-focus ATW.
-                    let count = if !video && projections.is_none() && !camera_selected
-                        && full_cost > physical * 3 / 2 {
-                        let age_limit = (250_000_000 / physical.max(1)).clamp(2, 24) as u32;
-                        ((count * 3).div_ceil(2)).min(age_limit)
-                    } else {
-                        count
-                    };
-                    let count = if projections.is_some() {
-                        self.projection_budget.band_count(physical).max(count)
-                    } else {
-                        count
-                    };
-                    let side = if eyes[0].panel_rotation[2] != 0. { extent.width } else { extent.height };
-                    let count = if video { count.min(4) } else { count }.min(side);
-                    let edges = projections.as_ref().map(|_| self.projection_budget.boundaries(count, side));
-                    self.atw.as_mut().unwrap().reserve(old.frame);
+                    let along_x = eyes[0].panel_rotation[2] != 0.;
+                    let side = if along_x { extent.width } else { extent.height };
+                    let plan = self.renderer.prepare_plan(slot, &eyes, &surfaces, &theme, panorama,
+                                                          projections.as_ref(), camera.as_ref())?;
+                    self.band_budget.observe_scene(plan.band_work(along_x,side), full_cost);
+                    self.renderer.producer_plans[slot] = Some((f.id, plan));
+                    let count = self.band_budget.band_count(
+                        physical, full_cost, projections.is_some() || camera_selected,
+                    );
+                    // Delayed measurements from empty sky underestimate the
+                    // first window strip after a fast turn. Keep two history
+                    // generations inside the emergency angular envelope.
+                    let count = if video {
+                        count.min(4)
+                    } else if fast_entry && projections.is_none() && !camera_selected {
+                        let ceiling = ((300_000_000 / physical.max(1) - 1) / 2).clamp(2, 24) as u32;
+                        count.max(8.min(ceiling))
+                    } else { count }.min(side);
+                    let edges = self.band_budget.boundaries(count, side);
+                    self.atw.as_mut().unwrap().reserve(writable.expect("selected producer target"));
                     self.job = Some(SceneJob {
                         source,
                         eyes,
@@ -871,7 +935,7 @@ impl Backend {
                     // submit only triangles that can reach this panel strip.
                     let along_x = job.eyes[0].panel_rotation[2] != 0.;
                     let side = if along_x { extent.width } else { extent.height };
-                    let edge = |i: u32| job.edges.as_ref().map_or_else(|| side * i / job.count, |e| e[i as usize]);
+                    let edge = |i: u32| job.edges[i as usize];
                     let start = edge(job.band);
                     let end = edge(job.band + 1);
                     let width = end - start;
@@ -885,7 +949,8 @@ impl Backend {
                     }
                     self.renderer.producer_generation = Some(job.source.frame);
                     self.renderer.producer_clip = Some(region);
-                    self.renderer.record(
+                    self.strip_timers[slot].begin(f.cmd);
+                    let strip_stats = self.renderer.record(
                         f.cmd,
                         slot,
                         &job.eyes,
@@ -912,10 +977,9 @@ impl Backend {
                         region,
                         complete,
                     );
-                    band_report = Some((job.source.frame, job.band, job.count));
-                    if job.projections.is_some() {
-                        projection_band = Some(crate::projection_budget::Strip { start, end, extent: side });
-                    }
+                    band_report = Some((job.source.frame, job.band, job.count, strip_stats, start, end));
+                    self.strip_timers[slot].mark(f.cmd, 1);
+                    timed_strip = Some(crate::band_budget::Strip { start, end, extent: side });
                     if complete {
                         self.job = None;
                         self.display.hold_inputs(false);
@@ -950,8 +1014,10 @@ impl Backend {
                 warped = Some(old);
                 warp_stats.scan
             } else {
-                self.job = None;
-                self.display.hold_inputs(false);
+                if !crate::atw::compatible_job(reuse_reject_mask) {
+                    self.job = None;
+                }
+                self.display.hold_inputs(self.job.is_some());
                 fresh = Some(source);
                 self.last_native_latch = latch_ns;
                 self.renderer
@@ -989,10 +1055,15 @@ impl Backend {
             }
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
+        self.renderer.native_probe = None;
+        if self.renderer.native_samples[slot] == Some(f.id) {
+            self.renderer.native_timers.as_ref().unwrap()[slot].mark(f.cmd, 2);
+        }
         if let (Some(atw), Some(scan), Some(src)) = (&mut self.atw, &scan, fresh) {
             atw.submitted_native(f.id);
             if copy_native_history {
-                atw.copy(f.cmd, scan.image, src, f.id, panel, true);
+                atw.copy_native(f.cmd, scan.image, src, f.id, panel, self.job.is_some(),
+                                mature.map(|(old, _)| old.frame));
             }
         }
         if visible_hands != 0 {
@@ -1024,18 +1095,21 @@ impl Backend {
             self.last_hand_mask = visible_hands;
         }
         if let Some(scan) = &scan {
-            if projection_band.is_some() || (warped.is_some() && band_report.is_none()) {
-                self.projection_budget.submitted(f.id, projection_band);
+            if let Some(strip) = timed_strip && self.strip_timers[slot].enabled() {
+                self.strip_timers[slot].mark(f.cmd, 2);
+                self.measured_strips[slot] = Some((f.id, strip));
+            } else if timed_strip.is_some() || (warped.is_some() && band_report.is_none()) {
+                self.band_budget.submitted(f.id, timed_strip);
             }
 
-            if let Some((source, band, count)) = band_report {
+            if let Some((source, band, count, stats, start, end)) = band_report {
                 eprintln!(
-                    "DIRECT_ATW_BAND scan={} source={} band={} total={} published={}",
+                    "DIRECT_ATW_BAND scan={} source={} band={} total={} published={} start={} end={} draws={} opaque_cores={} culled_scissor_px={}",
                     f.id,
                     source,
                     band,
                     count,
-                    u8::from(band == count)
+                    u8::from(band == count), start, end, stats.optical_draws, stats.opaque_cores, stats.culled_scissor_pixels
                 );
             }
             let src = warped.or(fresh);
@@ -1054,7 +1128,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} reuse_reject_mask={} native_probe={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -1090,6 +1164,8 @@ impl Backend {
                     .to_degrees()
                 }),
                 u8::from(reuse_fallback),
+                reuse_reject_mask,
+                u8::from(replay_native_scenes),
                 u8::from(self.renderer.atw_focus.is_some()),
                 warp_stats.focus_pixels[0],
                 warp_stats.focus_pixels[1],

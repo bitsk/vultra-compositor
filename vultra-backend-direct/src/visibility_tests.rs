@@ -647,6 +647,7 @@ fn export_gtk_optical_occlusion() {
         if std::env::var_os("GTK_OPTICS_SKY").is_some() {
             let (first, count) = rows.full();
             draws.push(OpticalDraw {
+                desktop_rgba: false,
                 pipeline: 0,
                 core: None,
                 set: vk::DescriptorSet::null(),
@@ -667,6 +668,7 @@ fn export_gtk_optical_occlusion() {
                 covers.push((draws.len(), r));
             }
             draws.push(OpticalDraw {
+                desktop_rgba: false,
                 pipeline: if std::env::var_os("GTK_OPTICS_PLANAR").is_some() {
                     10
                 } else {
@@ -688,9 +690,9 @@ fn export_gtk_optical_occlusion() {
                 u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
         }
         let proofs = optical_opaque::proofs(&draws, &covers);
-        optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), &mut stats);
+        optical_occlusion::trim(&mut draws, &covers, &eye, e, Some(&rows), None, &mut stats);
         if std::env::var_os("GTK_OPTICS_CORE").is_some() {
-            optical_opaque::specialize(&mut draws, &proofs, &eye, Some(&rows), &mut stats);
+            optical_opaque::specialize(&mut draws, &proofs, &eye, Some(&rows), None, &mut stats);
         }
         assert!(stats.culled_scissor_pixels > 32768);
         for d in draws {

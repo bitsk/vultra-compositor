@@ -75,9 +75,10 @@ bool clear_footprint(Shape s,vec2 uv,vec2 dx,vec2 dy) {
 
 // Linear premultiplied colour and alpha for one physical subpixel's ray.
 vec2 glass_channel(int channel, Shape s, vec3 normal, vec3 ray, float rim) {
+    vec4 glass = scene.glass * s.tint;
+    if (rim == 0.) return vec2(glass[channel]*glass.a,glass.a);
     float incidence = clamp(abs(dot(normalize(ray),normal)),0.0,1.0);
     float fresnel = pow(1.0-incidence, 5.0);
-    vec4 glass = scene.glass * s.tint;
     float tint = mix(glass[channel], 1.0, rim*scene.optics.z*(0.35+0.65*fresnel));
     return vec2(tint*glass.a,glass.a);
 }
@@ -85,7 +86,7 @@ vec2 glass_channel(int channel, Shape s, vec3 normal, vec3 ray, float rim) {
 
 #ifdef TEXTURE_INPUT
 vec2 texture_channel(int c, Shape s, int flags, vec2 uv, vec2 du, vec2 dv) {
-#if !defined(WINDOW_BACKDROP) && !defined(FUSED_PROJECTION)
+#if !defined(WINDOW_BACKDROP) && !defined(FUSED_PROJECTION) && !defined(DESKTOP_RGBA)
     if (clear_footprint(s, uv, du, dv)) return vec2(0.);
 #endif
     vec2 texel = window_channel(c, Footprint(uv, du, dv), flags);
@@ -159,6 +160,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
 #ifdef TEXTURE_INPUT
     vec2 layer = texture_channel(c, s, flags, h.uv, du, dv);
     if (rim>0. && layer.y<1.) layer+=(1.-layer.y)*rim*glass_channel(c,s,h.normal,ray,rim);
+#ifndef DESKTOP_RGBA
     if(s.effect.x<0.){
         float angle=6.2831853*dot(h.uv,vec2(.65,.35))-s.effect.y;
         float wave=.5+.5*cos(angle);
@@ -167,6 +169,7 @@ vec2 component(int c, vec3 ray, vec2 optical, vec3 dx, vec3 dy, vec4 submitted_r
         float pulse=edge*(.09+(.10+.10*fresnel)*wave*wave);
         layer=(1.-pulse)*layer+pulse*vec2(mix(scene.accent[c],1.,.6),1.);
     }
+#endif
     return layer*coverage;
 #else
     return glass_channel(c,s,h.normal,ray,rim)*coverage;
@@ -330,8 +333,27 @@ void main() {
     vec3 rx=dFdx(red_ray), ry=dFdy(red_ray), gx=dFdx(green_ray), gy=dFdy(green_ray), bx=dFdx(blue_ray), by=dFdy(blue_ray);
 #ifdef CONSTANT_COLOUR
     if (known_constant(eye.draw.x)) {
+#if defined(CHECK_RANK) || defined(BSP_ONLY)
+        // The proof covers geometry and filtered colour for all three rays.
+        // A divider can still separate their depth ownership at the seam.
+        Shape s=scene.shapes[eye.draw.x];
+        vec3 n=cross(s.down_height.xyz,s.right_width.xyz);
+        float z=-dot(eye.origin.xyz-s.center_radius.xyz,n);
+        vec3 weight=vec3(
+            in_rank(z/dot(n,red_ray),eye.draw.x,red_blue_uv.xy,red_ray),
+            in_rank(z/dot(n,green_ray),eye.draw.x,green_uv,green_ray),
+            in_rank(z/dot(n,blue_ray),eye.draw.x,red_blue_uv.zw,blue_ray));
+        if (all(equal(weight,vec3(0.)))) discard;
+        opacity=vec4(weight,OUTPUT_COVERAGE?weight.g:1.);
+        colour=vec4(weight*scene.constant_rgb[eye.draw.x].rgb,opacity.a);
+        if (eye.draw.w>=0) {
+            opacity.a=max(weight.r,max(weight.g,weight.b));
+            colour.a=float(eye.draw.w)*min(weight.r,min(weight.g,weight.b));
+        }
+#else
         opacity=vec4(1.);
         colour=vec4(scene.constant_rgb[eye.draw.x].rgb,float(eye.draw.w!=0));
+#endif
         return;
     }
 #endif

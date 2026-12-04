@@ -39,6 +39,9 @@ vec2 component(int c, vec3 ray, vec2 uv) {
     bool halo=s.effect.z>=0.;
 #endif
     bool first=inside_bounds(i,uv) && hit_volume(s,eye.origin.xyz,ray,halo,halo?0u:face_mask(i,uv),h);
+#ifdef BSP_ONLY
+    if (!first || !in_rank(h.t,i,uv,ray)) return vec2(0.);
+#endif
     vec2 a=first?shade_volume(c,s,h,ray,halo):vec2(0.);
 #ifdef BODY_HALO
     int j=eye.draw.y;

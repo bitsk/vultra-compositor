@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen20) unstable; urgency=medium
+
+  * Bound crossing window draws and balance desktop ATW scene bands.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 10:42:57 +0800
+
 xr-shell (0.3.28+lumen19) unstable; urgency=medium
 
   * Request realtime scan and VBlank scheduling after normal worker setup.

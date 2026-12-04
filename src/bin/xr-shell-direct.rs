@@ -41,6 +41,7 @@ struct Options {
     atw: bool,
     ffr: bool,
     replay: Option<PathBuf>,
+    replay_native_scenes: bool,
     validation: bool,
     openxr: bool,
     frames: Option<u64>,
@@ -59,6 +60,7 @@ impl Options {
         let mut atw = false;
         let mut ffr = true;
         let mut replay = false;
+        let mut replay_native_scenes = false;
         let mut validation = false;
         let mut openxr = false;
         let mut frames = None;
@@ -89,6 +91,7 @@ impl Options {
                     other => bail!("unknown fixed foveation mode {other}"),
                 },
                 "--debug-replay" => replay = true,
+                "--replay-native-scenes" => replay_native_scenes = true,
                 "--validation" => validation = true,
                 "--openxr-clients" => openxr = true,
                 "--frames" => {
@@ -111,6 +114,7 @@ impl Options {
             "--panorama and --aether-environments select different environment sources"
         );
         let desktop: PathBuf = desktop.context("--desktop-socket is required")?;
+        ensure!(!replay_native_scenes || replay, "native replay measurement requires isolated inputs");
         let replay = if replay {
             ensure!(
                 atw && camera.is_none(),
@@ -135,6 +139,7 @@ impl Options {
         Ok(Self {
             desktop,
             replay,
+            replay_native_scenes,
             xcb,
             atw,
             ffr,
@@ -236,6 +241,9 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         initial_sky,
         o.xcb,
     )?;
+    if o.replay_native_scenes && let Some(dir) = &o.replay {
+        backend.measure_native_replay(dir.join("motion.trace"));
+    }
     if let Some(root) = &o.aether_environments {
         for (sky, directory) in [
             (Sky::Qingkong, "qingkong"),

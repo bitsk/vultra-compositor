@@ -27,22 +27,16 @@ vec2 window_channel(int c, Footprint f, int flags) {
 #ifdef RGB_ONLY
     vec4 pixel = sample_plane(source, f);
 #else
+#ifndef DESKTOP_RGBA
     if ((flags & 8) != 0) return vec2(video_linear(dot(video_codes(f), decode[c])), 1.);
+#endif
     vec4 pixel = textureGrad(source, f.uv, f.dx, f.dy);
 #endif
     return vec2(pixel[c], pixel.a);
 }
 
 vec3 opaque_window(Footprint r, Footprint g, Footprint b, int flags) {
-    vec2 size = vec2(textureSize(source,0));
-    vec2 separation = max(abs(r.uv-g.uv),abs(b.uv-g.uv))*size;
-    // Share a bilinear result only during magnification. In minification
-    // coincident centres can still have different anisotropic footprints.
-    vec2 span = max(abs(r.dx)+abs(r.dy),max(abs(g.dx)+abs(g.dy),abs(b.dx)+abs(b.dy)))*size;
-    if (max(separation.x,separation.y) <= 1./256. && dot(span,span) <= 1.) {
-        if ((flags & 8) == 0) return textureLod(source,g.uv,0.).rgb;
-        vec3 v = video_codes(g);
-        return vec3(video_linear(dot(v,decode[0])),video_linear(dot(v,decode[1])),video_linear(dot(v,decode[2])));
-    }
+    // A certified opaque interior still has three calibrated sample centres
+    // and three filter footprints, including at the optical axis.
     return vec3(window_channel(0,r,flags).x,window_channel(1,g,flags).x,window_channel(2,b,flags).x);
 }

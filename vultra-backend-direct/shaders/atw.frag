@@ -45,6 +45,10 @@ void main() {
         vec3 h=focus_uv[c],dx=grad_x[c],dy=grad_y[c];
         vec2 uv=h.xy/max(h.z,1.e-8);
         vec2 old=history_uv[c];
+        if (!unity && (!inside(old) || !inside(lens_uv[c]))) {
+            rgb[c]=visible_sky(c,lens_uv[c]);
+            continue;
+        }
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,
                              warp.eye_rect.xy+half_texel,warp.eye_rect.xy+warp.eye_rect.zw-half_texel);
         vec4 panel=unity
@@ -62,7 +66,6 @@ void main() {
                 if (t.a==1.) rgb[c]=premult_channel(t[c],1.,warp.grid.w);
             }
         }
-        if (!unity && (!inside(old) || !inside(lens_uv[c]))) rgb[c]=visible_sky(c,lens_uv[c]);
     }
     colour=vec4(rgb,1.);
 }

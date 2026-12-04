@@ -7,6 +7,12 @@ use anyhow::{Result, ensure};
 use ash::vk;
 use hyperspace_scene::spatial::{Frame, add, cross, dot, scale, sub};
 
+mod ray_cone;
+mod plane_draws;
+use plane_draws::plane_draws;
+pub(crate) use plane_draws::{piece_frame, piece_halfspaces};
+use ray_cone::{arc_cone, clip_face, cone_witness, sphere_plane_order};
+
 const CELLS: usize = 64;
 const FOOTPRINT_LEVEL: usize = 4;
 // Conservative coverage at bin boundaries, including raster subpixel snapping.
@@ -122,24 +128,26 @@ fn projected_volume(eye: &Eye, frame: Frame, radius: Option<f32>) -> Projection 
     let Some(radius) = radius else {
         return projected(eye, frame);
     };
-    // Eye-aligned cube encloses the complete rotated mesh. Project all corners
-    // so the shape scissor never loses a chromatically warped silhouette.
+    // The two tangent lines to the sphere in each view-axis section
+    // bound its perspective silhouette. Use f64 for near-plane tangencies.
     let [x, y, z] = eye_space(eye, sub(frame.position, eye.origin));
     let depth = [-z - radius, -z + radius];
     let mut uv = Bounds::empty();
     if depth[1] > 0. && depth[0] <= 0. {
-        uv = Bounds {
-            lo: [0.; 2],
-            hi: [1.; 2],
-        };
+        uv = Bounds { lo: [0.; 2], hi: [1.; 2] };
     } else if depth[0] > 0. {
-        let [l, r, u, d] = eye.fov;
-        for distance in depth {
-            for x in [x - radius, x + radius] {
-                for y in [y - radius, y + radius] {
-                    uv.point([(x / distance - l) / (r - l), (y / distance - u) / (d - u)]);
-                }
-            }
+        let d = f64::from(-z);
+        let radius = f64::from(radius);
+        let denominator = (d - radius) * (d + radius);
+        for (axis, value) in [x, y].into_iter().enumerate() {
+            let v = f64::from(value);
+            let dv = radius * (v * v + denominator).sqrt();
+            let [start, end] = [eye.fov[2*axis], eye.fov[2*axis+1]].map(f64::from);
+            let to_uv = |t| ((t / denominator - start) / (end - start)) as f32;
+            let a = to_uv(v * d - dv);
+            let b = to_uv(v * d + dv);
+            uv.lo[axis] = a.min(b) - 1e-5;
+            uv.hi[axis] = a.max(b) + 1e-5;
         }
     }
     Projection {
@@ -226,6 +234,16 @@ enum Overlap {
     Crossing,
 }
 
+// On a common positive ray the projection onto any separating axis is
+// monotone from zero. If zero lies in the gap, no ray can hit both shapes.
+fn separated_slabs(a: [f32;2], b: [f32;2], eps:f32) -> Option<Overlap> {
+    let (near, far, a_low)=if a[1]+eps < b[0] { (a,b,true) }
+        else if b[1]+eps < a[0] { (b,a,false) } else {return None};
+    Some(if near[1] >= 0. {Overlap::Ordered{a_nearer:a_low}}
+         else if far[0] <= 0. {Overlap::Ordered{a_nearer:!a_low}}
+         else {Overlap::Disjoint})
+}
+
 fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Surface)) -> Overlap {
     let (a, sa) = a;
     let (b, sb) = b;
@@ -249,14 +267,116 @@ fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Su
         return Overlap::Disjoint;
     }
     let eps = 2e-5 * (1. + a.depth[1].abs() + b.depth[1].abs());
+    let fa = sa.bounds_frame();
+    let fb = sb.bounds_frame();
+    let [l, r, u, d] = eye.fov;
+    let ray_rect = || {
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+            .map(|(x, y)| [f64::from(l + (r - l) * x), f64::from(u + (d - u) * y)])
+            .to_vec()
+    };
+    let planar = a.plane.is_some() && b.plane.is_some();
+    let finite_order = if planar && before_surface(eye, fa, fb, eps) {
+        Some(true)
+    } else if planar && before_surface(eye, fb, fa, eps) {
+        Some(false)
+    } else {
+        None
+    };
+    let polygon = planar.then(|| clip_face(eye, fb, clip_face(eye, fa, ray_rect())));
+    if polygon.as_ref().is_some_and(Vec::is_empty) {
+        return Overlap::Disjoint;
+    }
+    if let Some(a_nearer) = finite_order {
+        return Overlap::Ordered { a_nearer };
+    }
+    if !planar
+        && sa.volume_radius().is_none()
+        && sb.volume_radius().is_none()
+        && arc_cone(eye, fa, arc_cone(eye, fb, ray_rect())).is_empty()
+    {
+        return Overlap::Disjoint;
+    }
     if a.depth[1] + eps < b.depth[0] || (a.plane.is_some() && a.plane == b.plane) {
         return Overlap::Ordered { a_nearer: true };
     }
     if b.depth[1] + eps < a.depth[0] {
         return Overlap::Ordered { a_nearer: false };
     }
-    if sa.volume_radius().is_some() || sb.volume_radius().is_some() {
+    if let Some((sphere, radius, other, other_radius, first)) = sa
+        .volume_radius()
+        .map(|rad| (fa, rad, fb, sb.volume_radius(), true))
+        .or_else(|| sb.volume_radius().map(|rad| (fb, rad, fa, None, false)))
+    {
+        let c = eye_space(eye, sub(sphere.position, eye.origin));
+        let mut polygon = ray_rect();
+        if other_radius.is_none() {
+            polygon = arc_cone(eye, other, polygon);
+        }
+        let Some(ray) = cone_witness(c, radius + eps, &polygon) else {
+            return Overlap::Disjoint;
+        };
+        if other_radius.is_none()
+            && let Some(plane) = if first { b.plane } else { a.plane }
+        {
+            return match sphere_plane_order(plane, &polygon, ray, c, radius, eps) {
+                Some(sphere_first) => Overlap::Ordered {
+                    a_nearer: first == sphere_first,
+                },
+                None => Overlap::Crossing,
+            };
+        }
+        if other_radius.is_none() && other.curve > 0. {
+            let axis = other.down;
+            let origin = add(other.position, scale(other.normal(), other.curve));
+            let radial = |p| {
+                let v = cross(axis, sub(p, origin));
+                dot(v, v).sqrt()
+            };
+            if radial(eye.origin) < other.curve - eps {
+                let dist = radial(sphere.position);
+                if dist + radius < other.curve - eps {
+                    return Overlap::Ordered { a_nearer: first };
+                }
+                if dist - radius > other.curve + eps {
+                    return Overlap::Ordered { a_nearer: !first };
+                }
+            }
+        }
+        // A separating plane through the eye-facing hull supports either
+        // shape. Sphere support on a unit axis is centre +/- radius.
+        let dir = sub(sphere.position, eye.origin);
+        let axes = [
+            other.normal(),
+            other.right,
+            other.down,
+            dir,
+            sub(sphere.position, other.position),
+        ];
+        for axis in axes {
+            let len = dot(axis, axis).sqrt();
+            if len <= eps {
+                continue;
+            }
+            let n = scale(axis, 1. / len);
+            let center = dot(dir, n);
+            let (lo, hi) = (center - radius, center + radius);
+            let [ol, oh] = if let Some(rad) = other_radius {
+                let k = dot(sub(other.position, eye.origin), n);
+                [k - rad, k + rad]
+            } else {
+                support(other, eye.origin, n)
+            };
+            let (a,b) = if first { ([lo,hi],[ol,oh]) } else { ([ol,oh],[lo,hi]) };
+            if let Some(order)=separated_slabs(a,b,eps) {return order;}
+        }
         return Overlap::Crossing;
+    }
+    if before_surface(eye, fa, fb, eps) {
+        return Overlap::Ordered { a_nearer: true };
+    }
+    if before_surface(eye, fb, fa, eps) {
+        return Overlap::Ordered { a_nearer: false };
     }
     let (Some((pa, na)), Some((pb, nb))) = (a.plane, b.plane) else {
         let fa = sa.bounds_frame();
@@ -302,22 +422,60 @@ fn overlap(eye: &Eye, uv: Bounds, a: &(Projection, Surface), b: &(Projection, Su
                 None => Overlap::Disjoint,
             };
         }
+        if fa.curve > 0. && fb.curve > 0. {
+            for axis in [fa.normal(), fb.normal(), fa.down, fb.down, fa.right, fb.right] {
+                if let Some(order)=separated_slabs(support(fa,eye.origin,axis),
+                                                    support(fb,eye.origin,axis),eps) {
+                    return order;
+                }
+            }
+            let split = |frame: Frame| {
+                let w = frame.logical[0] / 4.;
+                std::array::from_fn::<_, 4, _>(|i| {
+                    frame.curved_rect([i as f32 * w, 0., w, frame.logical[1]], 0.)
+                })
+            };
+            let mut relation = None;
+            let a_patches = split(fa);
+            let b_patches = split(fb);
+            for patch in a_patches {
+                let poly = arc_cone(eye, patch, ray_rect());
+                if poly.is_empty() {
+                    continue;
+                }
+                for other in b_patches {
+                    if arc_cone(eye, other, poly.clone()).is_empty() {
+                        continue;
+                    }
+                    let near = if before_surface(eye, patch, other, eps) {
+                        true
+                    } else if before_surface(eye, other, patch, eps) {
+                        false
+                    } else {
+                        return Overlap::Crossing;
+                    };
+                    if relation.is_some_and(|old| old != near) {
+                        return Overlap::Crossing;
+                    }
+                    relation = Some(near);
+                }
+            }
+            return relation.map_or(Overlap::Disjoint, |a_nearer| Overlap::Ordered { a_nearer });
+        }
         return Overlap::Crossing;
     };
     // For positive hits the sign of (t_a - t_b) follows a linear function of
-    // the ray. Its extrema are at the overlapping optical rectangle's corners.
+    // the ray. Its extrema are at the clipped common footprint's vertices.
     let delta = scale(sub(scale(nb, pa), scale(na, pb)), (pa * pb).signum());
-    let [l, r, u, d] = eye.fov;
+    let polygon = polygon.expect("two finite planes");
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     let mut largest_ray = 1.0f32;
-    for x in [left, right].map(|x| l + (r - l) * x) {
-        for y in [top, bottom].map(|y| u + (d - u) * y) {
-            let v = dot(delta, [x, y, -1.]);
-            min = min.min(v);
-            max = max.max(v);
-            largest_ray = largest_ray.max(x.abs() + y.abs() + 1.);
-        }
+    for [x, y] in polygon {
+        let v = dot(delta, [x as f32, y as f32, -1.]);
+        min = min.min(v);
+        max = max.max(v);
+        largest_ray = largest_ray.max(x.abs() as f32 + y.abs() as f32 + 1.);
     }
     let numerical_margin = eps * largest_ray;
     if max < -numerical_margin {
@@ -461,6 +619,9 @@ pub struct OpticalGrid {
 #[derive(Clone)]
 pub struct OpticalRegion {
     pub ordered: bool,
+    pub plane_draws: Option<Vec<(usize, i32)>>,
+    pub farther_masks: Vec<u32>,
+    pub rank_bounds: Vec<(usize,usize)>,
     pub first: u32,
     pub count: u32,
     pub scissor: vk::Rect2D,
@@ -685,7 +846,32 @@ impl OpticalGrid {
     ) -> Option<(vk::Rect2D, u32, u32)> {
         const LEVEL: usize = CELLS.ilog2() as usize;
         const SIDE: usize = CELLS;
-        let bounds = projected_volume(eye, frame, radius).uv;
+        let mut bounds = projected_volume(eye, frame, radius).uv;
+        // Intersect oblique panes with the visible field before converting to
+        // panel tiles. A corner behind the eye can give a full-eye AABB even
+        // when only a narrow sliver of the finite pane is in front.
+        if radius.is_none() {
+            let [l, r, u, d] = eye.fov;
+            let field = [[l,u],[r,u],[r,d],[l,d]].map(|p| p.map(f64::from));
+            let mut tight = Bounds::empty();
+            let pieces = if frame.curve > 0. {
+                (frame.size[0] / frame.curve / 0.5).ceil().clamp(1., 16.) as usize
+            } else { 1 };
+            for i in 0..pieces {
+                let patch = if pieces == 1 { frame } else {
+                    let w = frame.logical[0] / pieces as f32;
+                    frame.curved_rect([w * i as f32, 0., w, frame.logical[1]], 0.)
+                };
+                for [x,y] in arc_cone(eye, patch, field.to_vec()) {
+                    tight.point([((x - f64::from(l)) / f64::from(r-l)) as f32,
+                                 ((y - f64::from(u)) / f64::from(d-u)) as f32]);
+                }
+            }
+            for i in 0..2 {
+                bounds.lo[i] = bounds.lo[i].max(tight.lo[i] - 1e-5);
+                bounds.hi[i] = bounds.hi[i].min(tight.hi[i] + 1e-5);
+            }
+        }
         let mut lo = [SIDE; 2];
         let mut hi = [0; 2];
         let mut span = (u32::MAX, 0);
@@ -838,6 +1024,9 @@ impl OpticalGrid {
             } else {
                 span[0].hypot(span[1])
             };
+        if !margin.is_finite() {
+            return false;
+        }
         let radius = surface.corner_radius_px.max(0.);
         for x in [extent.lo[0], extent.hi[0]] {
             for y in [extent.lo[1], extent.hi[1]] {
@@ -907,6 +1096,16 @@ impl OpticalGrid {
         surface: &Surface,
         draw: vk::Rect2D,
     ) -> Option<vk::Rect2D> {
+        self.solid_piece(eye, surface, draw, &[])
+    }
+
+    pub(crate) fn solid_piece(
+        &self,
+        eye: &Eye,
+        surface: &Surface,
+        draw: vk::Rect2D,
+        halfspaces: &[[f32; 3]],
+    ) -> Option<vk::Rect2D> {
         const LEVEL: usize = CELLS.ilog2() as usize;
         const SIDE: usize = 1 << LEVEL;
         if !surface.coverage.has_solid()
@@ -939,6 +1138,21 @@ impl OpticalGrid {
             draw.extent.height,
             view.extent.height,
         );
+        // A parent encloses all calibrated rays and maximum gradients of
+        // its children. Reuse successful 4x4 proofs, retaining the per-leaf
+        // check for partially covered cells and the original optical mask.
+        let certify = |tile: Tile| {
+            tile.end != 0 && halfspaces.iter().all(|&[a,b,c]| {
+                        // Extremum of the linear divider over all RGB rays of
+                        // this native cell, with an outward rounding guard.
+                        let [l,t,r,d] = tile.uv.shader_bounds();
+                        let lower = c + a * (if a < 0. { r } else { l })
+                                      + b * (if b < 0. { d } else { t });
+                        lower > 2e-5 * (1. + a.abs() + b.abs() + c.abs())
+                    }) && Self::proves_solid(eye, surface, tile, true)
+        };
+        const BLOCK_SIDE: usize = SIDE / 4;
+        let mut coarse = [None; BLOCK_SIDE * BLOCK_SIDE];
         let mut heights = [0usize; SIDE + 1];
         let mut best = [0usize; 4];
         let mut largest = 0;
@@ -949,7 +1163,9 @@ impl OpticalGrid {
             for x in xs.start..=xs.end {
                 let solid = x < xs.end && {
                     let tile = self.levels[LEVEL][y * SIDE + x];
-                    tile.end != 0 && Self::proves_solid(eye, surface, tile, true)
+                    let block = (y / 4) * BLOCK_SIDE + x / 4;
+                    tile.end != 0 && (*coarse[block].get_or_insert_with(||
+                        certify(self.levels[LEVEL-2][block])) || certify(tile))
                 };
                 heights[x] = if solid { heights[x] + 1 } else { 0 };
                 let mut left = x;
@@ -1103,7 +1319,7 @@ impl OpticalGrid {
                 }
                 if !ordered.is_empty() {
                     ordered.reverse();
-                    regions.push(region(root, eye.viewport, &visible, Some(&ordered)));
+                    regions.push(region(eye, root, eye.viewport, &visible, Some(&ordered)));
                     ordered.clear();
                 }
                 if group.len() > 1 {
@@ -1116,8 +1332,15 @@ impl OpticalGrid {
                             && matches!(surface.effect, crate::SurfaceEffect::None)
                             && (r.min(1.) - l.max(0.)).max(0.) * (b.min(1.) - t.max(0.)).max(0.) > 0.25
                     });
+                    if group.len() <= MAX_SURFACES {
+                        let root_region = region(eye, root, eye.viewport, &members, None);
+                        if root_region.plane_draws.is_some() {
+                            regions.push(root_region);
+                            continue;
+                        }
+                    }
                     if group.len() == 2 && !large_pair {
-                        regions.push(region(root, eye.viewport, &members, None));
+                        regions.push(region(eye, root, eye.viewport, &members, None));
                     } else {
                         regions.extend(self.partition(eye, &members, false)?);
                     }
@@ -1125,14 +1348,14 @@ impl OpticalGrid {
             }
             if !ordered.is_empty() {
                 ordered.reverse();
-                regions.push(region(root, eye.viewport, &visible, Some(&ordered)));
+                regions.push(region(eye, root, eye.viewport, &visible, Some(&ordered)));
             }
             return Ok(regions);
         }
         if visible.len() <= MAX_SURFACES
             && let Some(order) = depth_order(eye, root.uv, &visible)
         {
-            return Ok(vec![region(root, eye.viewport, &visible, Some(&order))]);
+            return Ok(vec![region(eye, root, eye.viewport, &visible, Some(&order))]);
         }
         self.partition(eye, &visible, true)
     }
@@ -1162,7 +1385,42 @@ impl OpticalGrid {
             let certified = (visible.len() <= MAX_SURFACES)
                 .then(|| depth_order(eye, t.uv, &visible))
                 .flatten();
-            if visible.len() > MAX_SURFACES || (certified.is_none() && level < 3) {
+            // Splitting a cycle replicated in all four children multiplies
+            // commands without removing a rank comparison. Subdivide a real
+            // seam only where enough children become cheaper. An unsplit
+            // component still evaluates exact per-channel depth in the shader.
+            let seam_saves_work = certified.is_none()
+                && level < 3
+                && (projections || {
+                    let parent_cost = visible.len() * visible.len();
+                    let mut child_cost = 0;
+                    let mut commands = 0;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let child =
+                                self.levels[level + 1][(2 * y + dy) * (2 * side) + 2 * x + dx];
+                            if child.end == 0 {
+                                continue;
+                            }
+                            let faces: Vec<_> = visible
+                                .iter()
+                                .copied()
+                                .filter(|(p, _)| child.uv.includes(&p.uv))
+                                .collect();
+                            let cost: usize = depth_groups(eye, child.uv, &faces)
+                                .iter()
+                                .map(|g| match g.len() {
+                                    2 => 3,
+                                    n => n * n,
+                                })
+                                .sum();
+                            child_cost += cost * faces.len();
+                            commands += cost;
+                        }
+                    }
+                    commands <= parent_cost * 2 && child_cost < 3 * parent_cost * visible.len()
+                });
+            if visible.len() > MAX_SURFACES || seam_saves_work {
                 ensure!(
                     level + 1 < self.levels.len(),
                     "direct optical tile ({x},{y}) covers {} surfaces; local limit {MAX_SURFACES}",
@@ -1203,10 +1461,16 @@ impl OpticalGrid {
                 // comparisons. Other groups blend in their certified order.
                 for group in depth_groups(eye, t.uv, &visible).into_iter().rev() {
                     let members: Vec<_> = group.into_iter().map(|i| visible[i]).collect();
-                    regions.push(region(t, scissor, &members, None));
+                    regions.push(region(
+                        eye,
+                        t,
+                        scissor,
+                        &members,
+                        (members.len() == 1).then_some(&[0][..]),
+                    ));
                 }
             } else {
-                regions.push(region(t, scissor, &visible, certified.as_deref()));
+                regions.push(region(eye, t, scissor, &visible, certified.as_deref()));
             }
         }
         Ok(regions)
@@ -1214,6 +1478,7 @@ impl OpticalGrid {
 }
 
 fn region(
+    eye: &Eye,
     t: Tile,
     scissor: vk::Rect2D,
     visible: &[&(Projection, Surface)],
@@ -1221,14 +1486,73 @@ fn region(
 ) -> OpticalRegion {
     let mut bounds = [[0.; 4]; MAX_SURFACES];
     let n = order.map_or(visible.len(), <[usize]>::len);
-    let surfaces = (0..n)
+    let surfaces: Vec<_> = (0..n)
         .map(|i| {
             let (projection, surface) = visible[order.map_or(i, |indices| indices[i])];
             bounds[i] = projection.uv.shader_bounds();
             *surface
         })
         .collect();
+    // in_rank counts farther hits, not the index in a total sort. A
+    // farther shape can miss; it raises the lower bound only if it covers
+    // every ray. Mutually disjoint neighbours cannot both raise the rank.
+    let mut rank_bounds = vec![(0, 0); n];
+    let mut farther = vec![0u32; n];
+    if order.is_none() {
+        let mut adjacent = vec![0u32; n];
+        let covers: Vec<_> = visible
+            .iter()
+            .map(|(_, s)| OpticalGrid::proves_interior(eye, s, t, true, true))
+            .collect();
+        for j in 0..n {
+            for i in 0..j {
+                match overlap(eye, t.uv, visible[i], visible[j]) {
+                    Overlap::Disjoint => continue,
+                    Overlap::Ordered { a_nearer } => {
+                        let (near, far) = if a_nearer { (i, j) } else { (j, i) };
+                        farther[near] |= 1 << far;
+                        rank_bounds[near].0 += usize::from(covers[far]);
+                    }
+                    Overlap::Crossing => {
+                        farther[i] |= 1 << j;
+                        farther[j] |= 1 << i;
+                    }
+                }
+                adjacent[i] |= 1 << j;
+                adjacent[j] |= 1 << i;
+            }
+        }
+        fn clique(mask: u32, adj: &[u32]) -> usize {
+            if mask == 0 {
+                return 0;
+            }
+            let i = mask.trailing_zeros() as usize;
+            let rest = mask & (mask - 1);
+            let with = 1 + clique(rest & adj[i], adj);
+            if with >= rest.count_ones() as usize {
+                with
+            } else {
+                with.max(clique(rest, adj))
+            }
+        }
+        for (i, range) in rank_bounds.iter_mut().enumerate() {
+            range.1 = clique(farther[i], &adjacent);
+        }
+    }
+    let plane_draws = order
+        .is_none()
+        .then(|| {
+            let limit = rank_bounds
+                .iter()
+                .map(|(min, max)| max - min + 1)
+                .sum::<usize>();
+            plane_draws(eye, &surfaces, limit)
+        })
+        .flatten();
     OpticalRegion {
+        plane_draws,
+        farther_masks: farther,
+        rank_bounds,
         ordered: order.is_some(),
         first: t.start,
         count: t.end - t.start,
@@ -1256,6 +1580,179 @@ mod order_tests {
             effect: Default::default(),
             tint: [1.; 4],
         }
+    }
+
+    #[test]
+    fn finite_surround_and_rgb_ranks_agree_with_ray_hits() {
+        let eye = Eye {
+            rotation: [0., 0., 0., 1.],
+            origin: [0.032, 0., 0.],
+            fov: [-1., 1., 1., -1.],
+            panel_rotation: [1., 0., 0., 1.],
+            viewport: vk::Rect2D { offset: Default::default(), extent: vk::Extent2D { width: 1280, height: 1280 } },
+            first_index: 0,
+            index_count: 0,
+        };
+        let full = Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        };
+        let mut surround = [
+            surface([-0.8, 0., -1.6], -25., 0.),
+            surface([0., 0., -1.8], 0., 0.),
+            surface([0.8, 0., -1.6], 25., 0.),
+        ];
+        for s in &mut surround {
+            s.frame.size[0] = 0.68;
+        }
+        let items = surround.map(|s| (projected(&eye, s.frame), s));
+        let ordered = depth_order(&eye, full, &items.iter().collect::<Vec<_>>());
+        assert!(ordered.is_some());
+        let shapes = [
+            surface([0., 0., -1.], -29., 0.),
+            surface([0., 0., -1.], 28., 0.),
+            surface([0.62, 0., -1.2], -15., 0.),
+        ];
+        let textured = shapes.map(|mut s| {
+            s.texture = Some(crate::Texture {
+                view: vk::ImageView::null(), sampler: vk::Sampler::null(), chroma: None,
+            });
+            s
+        });
+        for shapes in [&textured[..2], &textured[..]] {
+            let items: Vec<_> = shapes.iter().map(|&s| (projected(&eye, s.frame), s)).collect();
+            let faces = items.iter().collect::<Vec<_>>();
+            assert!(matches!(
+                overlap(&eye, full, faces[0], faces[1]),
+                Overlap::Crossing
+            ));
+            let mut tile = Tile::empty();
+            tile.uv = full;
+            let r = region(&eye, tile, eye.viewport, &faces, None);
+            if shapes.len() == 2 {
+                let draws = r.plane_draws.as_ref().expect("true two-window split");
+                assert_eq!(draws.len(), 3);
+                assert_eq!(draws.iter().filter(|(_, code)| *code == -1).count(), 1);
+            }
+            for y in 0..27 {
+                for x in 0..95 {
+                    for (channel, shift) in [-0.018, 0., 0.021].into_iter().enumerate() {
+                        let ray = [(x as f32 - 47.) / 60. + shift, (y as f32 - 13.) / 33., -1.];
+                        let mut hits: Vec<_> = shapes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| {
+                                let (uv, t) = s.frame.project(eye.origin, ray)?;
+                                s.frame.inside(uv).then_some((i, t))
+                            })
+                            .collect();
+                        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+                        // Independent dual-source transmittance at each physical
+                        // subpixel, including clear and fully opaque layers.
+                        let alpha = [[0., 0.75, 1.], [0.4, 1., 0.1], [0.9, 0.2, 0.55]];
+                        let layer = |dst: f32, i: usize| {
+                            let a = alpha[i][channel];
+                            let source = (1 + i + channel) as f32 / 6.;
+                            source * a + (1. - a) * dst
+                        };
+                        let mut original = 0.125;
+                        let mut pruned = original;
+                        for (rank, (i, _)) in hits.iter().enumerate() {
+                            let (min, max) = r.rank_bounds[*i];
+                            for &(far, _) in &hits[..rank] {
+                                assert_ne!(r.farther_masks[*i] & (1 << far), 0);
+                            }
+                            original = layer(original, *i);
+                            if (min..=max).contains(&rank) {
+                                pruned = layer(pruned, *i);
+                            }
+                        }
+                        assert_eq!(original, pruned);
+                        let mut ordered = Vec::new();
+                        let plan = r.plane_draws.as_ref().expect("finite divider schedule");
+                        for &(i, code) in plan {
+                            let Some((_, t)) = hits.iter().find(|(id, _)| *id == i) else {
+                                continue;
+                            };
+                            let included = (0..shapes.len()).all(|j| {
+                                if code < 0 {
+                                    return true;
+                                }
+                                let mask = 1 << j;
+                                let front = (code >> 12) & 4095;
+                                if (code | front) & mask == 0 {
+                                    return true;
+                                }
+                                let f = shapes[j].frame;
+                                let n = f.normal();
+                                let distance = dot(sub(f.position, eye.origin), n) / dot(ray, n);
+                                let nearer = distance <= 0. || distance > *t || distance == *t && j > i;
+                                nearer == (front & mask != 0)
+                            });
+                            if code >= 1 << 28 {
+                                let uv = [(ray[0] + 1.) * 0.5, (1. - ray[1]) * 0.5];
+                                let certified = piece_halfspaces(&eye, shapes, i, code).iter().all(|h|
+                                    h[0]*uv[0] + h[1]*uv[1] + h[2] > 2e-5 * (1. + h[0].abs() + h[1].abs() + h[2].abs()));
+                                assert!(!certified || included);
+                            }
+                            if included {
+                                if code >= 1 << 28 {
+                                    let frame=piece_frame(&eye,shapes,i,code).expect("conservative half-space bounds");
+                                    let (uv, _)=frame.project(eye.origin,ray).expect("positive clipped-plane hit");
+                                    assert!(frame.inside(uv));
+                                }
+                                ordered.push(i);
+                            }
+                        }
+                        assert_eq!(ordered, hits.iter().map(|h| h.0).collect::<Vec<_>>());
+                        assert_eq!(ordered.into_iter().fold(0.125, layer), original);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_uses_the_finite_cone_and_plane() {
+        let eye = Eye {
+            rotation: [0., 0., 0., 1.],
+            origin: [0.; 3],
+            fov: [-1., 1., 1., -1.],
+            panel_rotation: [1., 0., 0., 1.],
+            viewport: vk::Rect2D::default(),
+            first_index: 0,
+            index_count: 0,
+        };
+        let full = Bounds {
+            lo: [0.; 2],
+            hi: [1.; 2],
+        };
+        let mut orb = surface([0., 0., -1.], 0., 0.);
+        orb.effect = crate::SurfaceEffect::Mesh {
+            radius: 0.12,
+            root: 0,
+            progress: None,
+            opacity: 1.,
+        };
+        let pair = |s: Surface| (projected_volume(&eye, s.frame, s.volume_radius()), s);
+        let orb = pair(orb);
+        let test = |f| overlap(&eye, full, &orb, &pair(f));
+        assert!(matches!(
+            test(surface([0., 0., -1.], 30., 0.)),
+            Overlap::Crossing
+        ));
+        assert!(matches!(
+            test(surface([0., 0., -1.7], 30., 0.)),
+            Overlap::Ordered { a_nearer: true }
+        ));
+        assert!(matches!(
+            test(surface([0., 0., -0.6], -10., 0.)),
+            Overlap::Ordered { a_nearer: false }
+        ));
+        assert!(matches!(
+            test(surface([0.9, 0.7, -1.], 35., 0.)),
+            Overlap::Disjoint
+        ));
     }
 
     #[test]

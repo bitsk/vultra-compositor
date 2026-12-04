@@ -54,8 +54,31 @@ bool in_rank(float t,int own,vec2 optical,vec3 ray) {
     vec3 d=submitted_ray(p,ray);
     float other=projection_t(0,p,ray,d,projection_uv(p,d));
     return (farther(other,int(scene.settings.x),t,own) ? 1 : 0)==eye.draw.y;
-#elif defined(CHECK_RANK)
+#elif defined(CHECK_RANK) || defined(BSP_ONLY)
     if (eye.draw.y<0) return true;
+#ifndef HAS_DEPTH
+#ifndef BSP_ONLY
+    if ((eye.draw.y & (1<<28))!=0)
+#endif
+    {
+        uint front=(uint(eye.draw.y)>>12)&4095u;
+        uint planes=(uint(eye.draw.y)&4095u)|front;
+        while (planes!=0u) {
+            int i=findLSB(planes);
+            planes &= planes-1u;
+            Shape plane=scene.shapes[i];
+            vec3 n=cross(plane.down_height.xyz,plane.right_width.xyz);
+            float offset=dot(eye.origin.xyz-plane.center_radius.xyz,n);
+            float denom=dot(ray,n);
+            // A ray parallel to the splitter stays in the eye half-space.
+            float depth=-offset/denom;
+            bool nearer=denom==0. || depth<=0. || farther(depth,i,t,own);
+            if (nearer!=((front & (1u<<i))!=0u)) return false;
+        }
+        return true;
+    }
+#endif
+#ifndef BSP_ONLY
     int rank=0;
     int surfaces=int(scene.settings.x);
 #ifdef FLAT_RANK
@@ -67,11 +90,21 @@ bool in_rank(float t,int own,vec2 optical,vec3 ray) {
         bool behind=inside_bounds(other,optical)
             && intersect_shape(scene.shapes[other],eye.origin.xyz,ray,h)
             && farther(h.t,other,t,own);
-        return int(behind)==eye.draw.y;
+        return int(behind)==(eye.draw.y&15);
     }
 #endif
+#ifdef HAS_DEPTH
+    // Submitted projections participate in the original full depth ordering.
     for (int i=0;i<surfaces;i++) {
         if (i==own || !inside_bounds(i,optical)) continue;
+#else
+    uint excluded=(uint(eye.draw.y)>>4) | (1u<<own);
+    uint candidates=((1u<<surfaces)-1u) & ~excluded;
+    while (candidates!=0u) {
+        int i=findLSB(candidates);
+        candidates &= candidates-1u;
+        if (!inside_bounds(i,optical)) continue;
+#endif
         Hit h;
         if (intersect_shape(scene.shapes[i],eye.origin.xyz,ray,h) && farther(h.t,i,t,own)) ++rank;
     }
@@ -84,7 +117,8 @@ bool in_rank(float t,int own,vec2 optical,vec3 ray) {
         if (farther(other,surfaces+i,t,own)) ++rank;
     }
 #endif
-    return rank==eye.draw.y;
+    return rank==(eye.draw.y&15);
+#endif
 #else
     return true;
 #endif

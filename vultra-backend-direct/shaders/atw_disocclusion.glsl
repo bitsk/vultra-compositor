@@ -6,9 +6,11 @@ float visible_sky(int channel, vec2 uv) {
     if (warp.sky_colours[1].a == 0. || any(lessThan(uv,vec2(0.))) || any(greaterThan(uv,vec2(1.)))) return 0.;
     vec3 v=vec3(mix(warp.fov.xz,warp.fov.yw,uv),-1.);
     vec3 ray=normalize(v+2.*cross(warp.rotation.xyz,cross(warp.rotation.xyz,v)+warp.rotation.w*v));
+    if (warp.sky.x<=0.) return atmosphere(ray,warp.sky_colours,warp.sky.zw,warp.sky.x)[channel];
     const float pi=3.14159265359;
     vec2 sky_uv=vec2(.5+(atan(ray.x,-ray.z)+warp.sky.y)/(2.*pi),acos(clamp(ray.y,-1.,1.))/pi);
+    float panorama=textureLod(current_sky,sky_uv,0.)[channel];
+    if (warp.sky.x==1.) return panorama;
     float base=atmosphere(ray,warp.sky_colours,warp.sky.zw,warp.sky.x)[channel];
-    if (warp.sky.x<=0.) return base;
-    return mix(base,textureLod(current_sky,sky_uv,0.)[channel],warp.sky.x);
+    return mix(base,panorama,warp.sky.x);
 }
