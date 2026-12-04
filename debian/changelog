@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen19+wivrn2) unstable; urgency=medium
+
+  * Include command capsule single-instance activation on wireless desktops.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 12:12:27 +0800
+
 xr-shell (0.3.28+lumen19+wivrn1) unstable; urgency=medium
 
   * Ship the wireless desktop with private mappings for sealed application frames.
