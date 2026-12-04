@@ -113,15 +113,26 @@ impl PanelImages {
             if dirty.is_empty() {
                 continue;
             }
-            let mut bytes = Vec::new();
+            let size = dirty
+                .iter()
+                .map(|[l, t, r, b]| u64::from(r - l) * u64::from(b - t) * 4)
+                .sum();
+            let upload = Buffer::host(
+                Rc::clone(&self.gpu),
+                size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+            let mut cursor = 0;
             let mut copies = Vec::with_capacity(dirty.len());
             let pixels = p.bgra.read();
             tile.coverage.update([p.width, p.height], &pixels, &dirty);
             for &[x, y, right, bottom] in &dirty {
-                let offset = bytes.len() as u64;
+                let offset = cursor as u64;
                 for row in y..bottom {
                     let i = (row as usize * p.width as usize + x as usize) * 4;
-                    bytes.extend_from_slice(&pixels[i..i + (right - x) as usize * 4]);
+                    let len = (right - x) as usize * 4;
+                    upload.write_at(cursor, &pixels[i..i + len])?;
+                    cursor += len;
                 }
                 copies.push(
                     vk::BufferImageCopy::default()
@@ -139,12 +150,6 @@ impl PanelImages {
                         }),
                 );
             }
-            let upload = Buffer::host(
-                Rc::clone(&self.gpu),
-                bytes.len() as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-            )?;
-            upload.write(&bytes)?;
             let image = &mut tile.image;
             let (layout, access, stage) = if image.initialized {
                 (
@@ -198,7 +203,7 @@ impl PanelImages {
                 );
             }
             image.initialized = true;
-            self.bytes_uploaded += bytes.len() as u64;
+            self.bytes_uploaded += size;
             self.copy_regions += copies.len() as u64;
             flight.uploads.push(upload);
         }

@@ -29,13 +29,8 @@ struct Feedback {
     avatar: Option<xr_agent_avatar::Presentation>,
     imports: Vec<(String, Result<(), String>)>,
 }
-struct Pixels {
-    id: String,
-    width: u32,
-    height: u32,
-    bytes: Option<Vec<u8>>,
-    damage: Option<Vec<[u32; 4]>>,
-}
+mod pixels;
+use pixels::Pixels;
 struct Snapshot {
     overlay_session: Option<u64>,
     exit_session: Option<u64>,
@@ -83,7 +78,7 @@ impl Snapshot {
             || self
                 .pixels
                 .as_ref()
-                .is_some_and(|ps| ps.iter().any(|p| p.bytes.is_some()))
+                .is_some_and(|ps| ps.iter().any(Pixels::changed))
             || !self.updates.is_empty()
     }
 
@@ -126,7 +121,7 @@ fn produce(
 
     let mut last = Instant::now();
     let mut geometry = Vec::new();
-    let mut previous_pixels: BTreeMap<String, Arc<PanelPixels>> = BTreeMap::new();
+    let mut previous_pixels: BTreeMap<String, Panel> = BTreeMap::new();
     let mut rays = [None; 2];
     let mut origin = 0;
     let mut origin_changed = false;
@@ -224,17 +219,9 @@ fn produce(
                 .prepared_panels()
                 .iter()
                 .map(|p| {
-                    let same = previous_pixels
-                        .get(&p.id)
-                        .is_some_and(|old| Arc::ptr_eq(old, &p.bgra));
-                    live.insert(p.id.clone(), p.bgra.clone());
-                    Pixels {
-                        id: p.id.clone(),
-                        width: p.width,
-                        height: p.height,
-                        bytes: (!same).then(|| p.bgra.read().to_vec()),
-                        damage: p.damage.clone(),
-                    }
+                    let update = Pixels::snapshot(p, previous_pixels.get(&p.id));
+                    live.insert(p.id.clone(), p.clone());
+                    update
                 })
                 .collect();
             previous_pixels = live;
@@ -381,20 +368,10 @@ pub(super) fn run(
                         let mut live = BTreeMap::new();
                         let mut panels = Vec::with_capacity(ps.len());
                         for p in ps {
-                            let pixels = match p.bytes {
-                                Some(bytes) => Arc::new(PanelPixels::Owned(bytes)),
-                                None => previous_pixels
-                                    .remove(&p.id)
-                                    .context("missing unchanged panel on the scan thread")?,
-                            };
-                            live.insert(p.id.clone(), pixels.clone());
-                            panels.push(Panel {
-                                id: p.id,
-                                width: p.width,
-                                height: p.height,
-                                bgra: pixels,
-                                damage: p.damage,
-                            });
+                            let old = previous_pixels.remove(p.id());
+                            let panel = p.apply(old)?;
+                            live.insert(panel.id.clone(), Arc::clone(&panel.bgra));
+                            panels.push(panel);
                         }
                         previous_pixels = live;
                         Ok(panels)
