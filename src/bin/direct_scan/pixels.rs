@@ -32,7 +32,9 @@ impl Pixels {
             Some(match &*panel.bgra {
                 PanelPixels::Owned(bytes) => PixelUpdate::Owned(Arc::clone(bytes)),
                 PanelPixels::Surface(surface) => {
-                    if !previous.is_some_and(|p| matches!(&*p.bgra, PanelPixels::Surface(_))) {
+                    if damage.as_deref() == Some(std::slice::from_ref(&full))
+                        || !previous.is_some_and(|p| matches!(&*p.bgra, PanelPixels::Surface(_)))
+                    {
                         damage = None;
                     }
                     let rects = damage.as_deref().unwrap_or(std::slice::from_ref(&full));
@@ -43,6 +45,12 @@ impl Pixels {
                     let mut packed = Vec::with_capacity(size);
                     let pixels = surface.borrow();
                     for &[l, t, r, b] in rects {
+                        if l == 0 && r == panel.width {
+                            packed.extend_from_slice(
+                                &pixels[(t * r * 4) as usize..(b * r * 4) as usize],
+                            );
+                            continue;
+                        }
                         for y in t..b {
                             let i = ((y * panel.width + l) * 4) as usize;
                             packed.extend_from_slice(&pixels[i..i + ((r - l) * 4) as usize]);

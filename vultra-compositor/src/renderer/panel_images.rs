@@ -128,11 +128,17 @@ impl PanelImages {
             tile.coverage.update([p.width, p.height], &pixels, &dirty);
             for &[x, y, right, bottom] in &dirty {
                 let offset = cursor as u64;
-                for row in y..bottom {
-                    let i = (row as usize * p.width as usize + x as usize) * 4;
-                    let len = (right - x) as usize * 4;
-                    upload.write_at(cursor, &pixels[i..i + len])?;
-                    cursor += len;
+                if x == 0 && right == p.width {
+                    let range = (y * p.width * 4) as usize..(bottom * p.width * 4) as usize;
+                    upload.write_at(cursor, &pixels[range.clone()])?;
+                    cursor += range.len();
+                } else {
+                    for row in y..bottom {
+                        let i = (row as usize * p.width as usize + x as usize) * 4;
+                        let len = (right - x) as usize * 4;
+                        upload.write_at(cursor, &pixels[i..i + len])?;
+                        cursor += len;
+                    }
                 }
                 copies.push(
                     vk::BufferImageCopy::default()
