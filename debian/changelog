@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen21) unstable; urgency=medium
+
+  * Set the realtime scan thread timer slack before entering the display loop.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 11:31:42 +0800
+
 xr-shell (0.3.28+lumen20) unstable; urgency=medium
 
   * Bound crossing window draws and balance desktop ATW scene bands.

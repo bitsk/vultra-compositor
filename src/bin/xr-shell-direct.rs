@@ -200,12 +200,16 @@ fn set_scheduler(fifo: Option<i32>) -> Result<()> {
         } < 0
         {
             return Err(std::io::Error::last_os_error()).context("set compositor scheduling policy");
-        } else {
-            eprintln!(
-                "DIRECT_SCHED requested=FIFO granted=true priority={priority} tid={}",
-                unsafe { libc::gettid() }
-            );
         }
+        // Timer slack is per-thread. Configure it after the desktop workers
+        // have started, on the thread which performs Direct's late pose read.
+        if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1_u64, 0_u64, 0_u64, 0_u64) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("set scan thread timer slack");
+        }
+        eprintln!(
+            "DIRECT_SCHED requested=FIFO granted=true priority={priority} timer_slack_ns=1 tid={}",
+            unsafe { libc::gettid() }
+        );
     }
     Ok(())
 }
