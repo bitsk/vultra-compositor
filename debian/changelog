@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen19+wivrn1) unstable; urgency=medium
+
+  * Ship the wireless desktop with private mappings for sealed application frames.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 11:30:14 +0800
+
 xr-shell (0.3.28+lumen19) unstable; urgency=medium
 
   * Request realtime scan and VBlank scheduling after normal worker setup.
