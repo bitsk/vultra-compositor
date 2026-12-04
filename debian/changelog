@@ -1,3 +1,10 @@
+xr-shell (0.3.28+lumen35) unstable; urgency=medium
+
+  * Specialize moving panoramic history scans on each calibrated eye.
+  * Match identity scan pipeline vertex input to its position-only shader.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 20:53:09 +0800
+
 xr-shell (0.3.28+lumen34) unstable; urgency=medium
 
   * Filter panoramic mips using independent calibrated RGB footprints.

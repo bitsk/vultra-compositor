@@ -40,7 +40,11 @@ void main() {
         }
     }
 #ifndef IDENTITY_HISTORY
+#ifdef MOVING_PANORAMA
+    const bool unity=false;
+#else
     bool unity=dot(warp.delta.xyz,warp.delta.xyz)==0.;
+#endif
     if (!unity && !inside(lens_uv[0]) && !inside(lens_uv[1]) && !inside(lens_uv[2])) {
         colour=vec4(0.,0.,0.,1.);
         return;
@@ -55,12 +59,10 @@ void main() {
         vec2 uv=h.xy/max(h.z,1.e-8);
 #ifndef IDENTITY_HISTORY
         vec2 old=history_uv[c];
-#ifndef IDENTITY_HISTORY
         if (!unity && (!inside(old) || !inside(lens_uv[c]))) {
             rgb[c]=visible_sky(c,lens_uv[c]);
             continue;
         }
-#endif
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,
                              warp.eye_rect.xy+half_texel,warp.eye_rect.xy+warp.eye_rect.zw-half_texel);
         vec4 panel=unity

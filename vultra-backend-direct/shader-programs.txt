@@ -30,6 +30,8 @@ atw-identity-mesh.spv atw_identity.vert
 atw-identity-bg.spv atw_identity.frag
 atw-identity-focus.spv atw.frag -DIDENTITY_HISTORY
 atw-colour.spv atw.frag
+atw-moving-focus.spv atw.frag -DMOVING_PANORAMA
+atw-moving-bg.spv atw_background.frag -DMOVING_PANORAMA
 atw-background.spv atw_background.frag
 atw-focus-colour.spv atw_focus.frag
 atw-focus-only.spv atw.vert -DFOCUS_OVERLAY -DFOCUS_ONLY

@@ -148,6 +148,18 @@ mod neck_tests {
     use super::*;
 
     #[test]
+    fn only_a_moving_fully_panoramic_eye_can_skip_the_sky_blend() {
+        let threshold = 1.0 / ((1_u64 << 60) as f32);
+        assert!(!moving_panorama(&[-0.0, 0.0, 0.0, -1.0], 1.0));
+        assert!(!moving_panorama(&[f32::from_bits(1), 0.0, 0.0, 1.0], 1.0));
+        assert!(!moving_panorama(&[threshold / 2.0, 0.0, 0.0, 1.0], 1.0));
+        assert!(moving_panorama(&[0.0, -threshold, 0.0, 1.0], 1.0));
+        for blend in [0.0, 0.5, f32::from_bits(1.0_f32.to_bits()-1)] {
+            assert!(!moving_panorama(&[0.0, 0.0, 0.25, 0.968], blend));
+        }
+    }
+
+    #[test]
     fn fast_entry_finishes_all_bands_and_waits_for_retirement() {
         let mut completed_bands = 0;
         let mut emergency = 0;
@@ -838,9 +850,18 @@ struct WarpUniform {
 pub(crate) struct WarpStats {
     pub scan: crate::VisibilityStats,
     pub identity_eyes: u32,
+    pub moving_panorama_eyes: u32,
     pub focus_pixels: [u64; 2],
     pub hidden_pixels: [u64; 2],
 }
+// Squaring any component >= 2^-60 yields a normal, positive float even on a
+// shader that flushes subnormals. Keep the original shader dot-product
+// decision for tiny nonzero rotations and the full sky blend during fades.
+fn moving_panorama(delta: &[f32; 4], blend: f32) -> bool {
+    const MIN_COMPONENT: f32 = 1.0 / ((1_u64 << 60) as f32);
+    blend == 1.0 && delta[..3].iter().any(|v| v.abs() >= MIN_COMPONENT)
+}
+
 impl DirectRenderer {
     pub(crate) fn focus_core(
         &self,
@@ -1094,6 +1115,8 @@ impl DirectRenderer {
                 }
             }
             let identity = u.delta[..3].iter().all(|&value| value == 0.);
+            let moving = moving_panorama(&u.delta, u.sky[0]);
+            stats.moving_panorama_eyes += u32::from(moving);
             stats.identity_eyes += u32::from(identity);
             let offset = slot.stride * i as u64;
             slot.uniform
@@ -1158,9 +1181,11 @@ impl DirectRenderer {
                 );
                 d.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
                 let mut draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
-                    let pipe = match (identity, pipe) {
-                        (true, 21) => 45,
-                        (true, 23) => 46,
+                    let pipe = match (identity, moving, pipe) {
+                        (true, _, 21) => 45,
+                        (true, _, 23) => 46,
+                        (_, true, 21) => 47,
+                        (_, true, 23) => 48,
                         _ => pipe,
                     };
                     d.cmd_bind_pipeline(

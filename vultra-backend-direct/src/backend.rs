@@ -1150,7 +1150,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} reuse_reject_mask={} native_probe={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={} warp_identity_eyes={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} reuse_reject_mask={} native_probe={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={} warp_identity_eyes={} warp_moving_panorama_eyes={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -1197,7 +1197,7 @@ impl Backend {
                 warp_stats.hidden_pixels[1],
                 u8::from(self.display.ffr_available),
                 u8::from(self.display.ffr_enabled),
-                u8::from(copy_native_history), warp_stats.identity_eyes
+                u8::from(copy_native_history), warp_stats.identity_eyes, warp_stats.moving_panorama_eyes
             );
         }
         if let Some(profile) = self.renderer.plan_profile {

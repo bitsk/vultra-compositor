@@ -73,7 +73,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 47]; 2],
+    pipelines: [[vk::Pipeline; 49]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -106,7 +106,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 47]; 2],
+            pipelines: [[vk::Pipeline::null(); 49]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -234,9 +234,6 @@ impl Graphics {
                 offset: 16,
             },
         ];
-        let input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&vertex_binding)
-            .vertex_attribute_descriptions(&attrs);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
         let viewport = vk::PipelineViewportStateCreateInfo::default()
@@ -387,19 +384,28 @@ impl Graphics {
                 ),
             ]);
         }
+        let mut position_only = None;
         if atw {
+            let identity_mesh = shader!("atw-identity-mesh.spv");
+            position_only = Some(identity_mesh);
             variants.push((21, shader!("atw-mesh.spv"), fragment!("atw-background.spv")));
             variants.push((23, shader!("atw-focus-mesh.spv"), fragment!("atw-colour.spv")));
-            variants.push((45, shader!("atw-identity-mesh.spv"), fragment!("atw-identity-bg.spv")));
+            variants.push((47, shader!("atw-mesh.spv"), fragment!("atw-moving-bg.spv")));
+            variants.push((48, shader!("atw-focus-mesh.spv"), fragment!("atw-moving-focus.spv")));
+            variants.push((45, identity_mesh, fragment!("atw-identity-bg.spv")));
             variants.push((46, shader!("atw-focus-only.spv"), fragment!("atw-identity-focus.spv")));
             variants.push((24, shader!("atw-focus-only.spv"), fragment!("atw-focus-colour.spv")));
         }
         for (slot, vert, (fragment, writes_opacity)) in variants {
+            let attributes = if Some(vert) == position_only { &attrs[..1] } else { &attrs[..] };
+            let input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vertex_binding)
+                .vertex_attribute_descriptions(attributes);
             let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28 | 37 | 45 | 46) {
+            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28 | 37 | 45..=48) {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [

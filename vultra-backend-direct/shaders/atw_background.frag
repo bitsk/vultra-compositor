@@ -15,10 +15,12 @@ layout(set=0,binding=0,std140) uniform Warp {
 #include "atw_disocclusion.glsl"
 layout(location=0) out vec4 colour;
 void main() {
+#ifndef MOVING_PANORAMA
     if (dot(warp.delta.xyz,warp.delta.xyz)==0.) {
         colour=vec4(texelFetch(history,ivec2(gl_FragCoord.xy),0).rgb,1.);
         return;
     }
+#endif
     vec2 step_uv=1./vec2(textureSize(history,0));
     vec2 base=gl_FragCoord.xy*step_uv;
     vec2 lo=warp.eye_rect.xy+.5*step_uv;
