@@ -7,6 +7,7 @@ use openxr as xr;
 use std::{io::Cursor, rc::Rc, sync::Arc};
 use vultra_gpu::{Buffer, Gpu};
 
+mod atlas_layout;
 mod companion;
 mod dmabuf;
 pub use dmabuf::{AlphaView, DmabufStream, SampledDmabuf, SuspendedBuffers};
@@ -214,6 +215,7 @@ pub struct Renderer {
     passthrough_requested: bool,
     passthrough_active: bool,
     atlas: Option<Atlas>,
+    atlas_dimension_limit: u32,
     atlas_upload: Option<AtlasUpload>,
     retired_atlas_staging: Option<Buffer>,
     atlas_entries: std::collections::BTreeMap<String, AtlasEntry>,
@@ -254,6 +256,9 @@ impl Renderer {
             draw_spans: std::cell::RefCell::new(Vec::with_capacity(25)),
             panel_indices: panel_indices(gpu.clone())?,
             dmabufs: DmabufStream::new(Rc::clone(&gpu), AlphaView::Srgb, true),
+            atlas_dimension_limit: unsafe {
+                gpu.instance.get_physical_device_properties(gpu.physical)
+            }.limits.max_image_dimension2_d,
             gpu,
             eyes: Vec::new(),
             format,
@@ -2192,59 +2197,36 @@ impl Renderer {
     pub fn update_panels(&mut self, panels: &[hyperspace_scene::Panel]) -> Result<()> {
         let started = std::time::Instant::now();
         ensure!(panels.len() <= 2048, "draw item limit");
-        let width = panels
-            .iter()
-            .map(|p| align_tile(p.width + 32))
-            .max()
-            .unwrap_or(4)
-            .max(512)
-            .next_power_of_two()
-            .min(4096);
-        let mut packing = Vec::new();
-        let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
-        for p in panels {
-            if x + align_tile(p.width + 32) > width {
-                x = 0;
-                y += row;
-                row = 0;
+        let existing = self.atlas.as_ref().map(|a| (a.width, a.height));
+        let same_slots = panels.iter().all(|p| {
+            self.atlas_entries.get(&p.id).is_some_and(|e| e.size == (p.width, p.height))
+        });
+        let ((width, height), packing) = if let Some(extent) = existing.filter(|_| same_slots) {
+            (extent, panels.iter().map(|p| self.atlas_entries[&p.id].position).collect())
+        } else {
+            let sizes: Vec<_> = panels.iter().map(|p| (align_tile(p.width + 32), align_tile(p.height + 32))).collect();
+            atlas_layout::pack(&sizes, self.atlas_dimension_limit, existing)
+                .with_context(|| format!("{} padded panels exceed Vulkan atlas limit {}",
+                                         panels.len(), self.atlas_dimension_limit))?
+        };
+        let replace_image = existing != Some((width, height));
+        // An unsubmitted batch has no GPU contents that can be reused.
+        let full = replace_image || self.atlas_upload.is_some();
+        let layout_changed = replace_image || !same_slots || panels.len() != self.atlas_entries.len();
+        let mut changed = Vec::new();
+        for (i, p) in panels.iter().enumerate() {
+            let prior = self.atlas_entries.get(&p.id);
+            let same_location = !full && prior.is_some_and(|e|
+                e.size == (p.width, p.height) && e.position == packing[i]);
+            if !same_location || prior.is_some_and(|e| !Arc::ptr_eq(&e.pixels, &p.bgra)) {
+                changed.push((i, same_location));
             }
-            packing.push((x + 16, y + 16));
-            x += align_tile(p.width + 32);
-            row = row.max(align_tile(p.height + 32));
         }
-        let height = (y + row).max(32).next_power_of_two();
-        ensure!(height <= 8192, "spatial atlas capacity");
-        // A second update before a render replaces the pending batch with a
-        // complete snapshot; never lose a tile staged by the previous update.
-        let replace_image = self
-            .atlas
-            .as_ref()
-            .is_none_or(|a| a.width != width || a.height != height);
-        let full = self.atlas_upload.is_some()
-            || replace_image
-            || panels.len() != self.atlas_entries.len()
-            || panels.iter().zip(&packing).any(|(p, position)| {
-                self.atlas_entries
-                    .get(&p.id)
-                    .is_none_or(|e| e.size != (p.width, p.height) || e.position != *position)
-            });
-        let changed: Vec<_> = panels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                (full
-                    || self
-                        .atlas_entries
-                        .get(&p.id)
-                        .is_none_or(|e| !Arc::ptr_eq(&e.pixels, &p.bgra)))
-                .then_some(i)
-            })
-            .collect();
         if !changed.is_empty() || self.atlas.as_ref().is_none_or(|a| !a.initialized) {
             let mut regions = Vec::new();
-            for &i in &changed {
+            for &(i, same_location) in &changed {
                 let p = &panels[i];
-                if !full && let Some(damage) = &p.damage {
+                if same_location && let Some(damage) = &p.damage {
                     regions.extend(disjoint_regions(damage).into_iter().map(|rect| (i, rect)));
                 } else {
                     regions.push((i, [0, 0, p.width, p.height]));
@@ -2349,7 +2331,7 @@ impl Renderer {
                 );
             }
         } // unchanged textures require neither allocation nor a GPU upload
-        if full {
+        if layout_changed {
             self.uv_map.clear();
             for (p, (x, y)) in panels.iter().zip(&packing) {
                 self.uv_map.insert(
@@ -2380,7 +2362,7 @@ impl Renderer {
         } else {
             // The layout check above verified every entry. Only its pixel
             // snapshot can change until a panel moves within the atlas.
-            for i in changed {
+            for (i, _) in changed {
                 let panel = &panels[i];
                 self.atlas_entries.get_mut(&panel.id).unwrap().pixels = panel.bgra.clone();
             }

@@ -560,6 +560,9 @@ fn render_session(
         });
         let mut new_desktop = desktop::Desktop::new(&path, options.debug_input)
             .context("create desktop component socket")?;
+        if options.wireless {
+            new_desktop.use_direct_shell_panels();
+        }
         if options.aether_environments.is_some() {
             use xr_component_ipc::{AetherPreset as P, AetherTheme};
             let mut supported = vec![P::Qingkong, P::Liuxia, P::Xingye];
