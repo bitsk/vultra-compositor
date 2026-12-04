@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufReader, Cursor},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Deserialize)]
@@ -30,6 +30,67 @@ struct Texture {
     right_uv: [f32; 2],
     sampler_u: String,
     sampler_v: String,
+    astc_4x4: Option<AstcAsset>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AstcAsset {
+    file: PathBuf,
+    sha256: String,
+    rgb_min: [u8; 3],
+    rgb_max: [u8; 3],
+}
+
+impl AstcAsset {
+    pub(crate) fn read(&self, width: u32, height: u32) -> Result<Vec<u8>> {
+        let data = fs::read(&self.file).context("read ASTC panorama")?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&data)) == self.sha256,
+            "ASTC panorama digest mismatch"
+        );
+        unpack_astc_mips(&data, width, height)
+    }
+}
+
+// The shipping KTX1 profile contains a single little-endian 2D sRGB ASTC 4x4
+// image and a complete chain. Remove the per-level sizes so Vulkan buffer
+// offsets stay aligned to the 16-byte compression block.
+fn unpack_astc_mips(ktx: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut data = ktx
+        .strip_prefix(b"\xabKTX 11\xbb\r\n\x1a\n")
+        .context("invalid panorama KTX1 signature")?;
+    let word = |data: &mut &[u8]| -> Result<u32> {
+        let (head, rest) = data
+            .split_at_checked(4)
+            .context("truncated panorama KTX1")?;
+        *data = rest;
+        Ok(u32::from_le_bytes(head.try_into()?))
+    };
+    let levels = u32::BITS - width.max(height).leading_zeros();
+    for expected in [
+        0x04030201, 0, 1, 0, 0x93D0, 0x1908, width, height, 0, 0, 1, levels, 0,
+    ] {
+        ensure!(
+            word(&mut data)? == expected,
+            "unexpected panorama format, dimensions or mip chain"
+        );
+    }
+    let mut blocks = Vec::with_capacity(data.len());
+    for level in 0..levels {
+        let size = astc_level_bytes((width >> level).max(1), (height >> level).max(1));
+        ensure!(word(&mut data)? == size, "invalid ASTC mip length");
+        let (mip, rest) = data
+            .split_at_checked(size as usize)
+            .context("truncated ASTC mip data")?;
+        blocks.extend_from_slice(mip);
+        data = rest;
+    }
+    ensure!(data.is_empty(), "unexpected trailing ASTC data");
+    Ok(blocks)
+}
+
+pub(crate) fn astc_level_bytes(width: u32, height: u32) -> u32 {
+    width.div_ceil(4) * height.div_ceil(4) * 16
 }
 #[derive(Deserialize)]
 struct Space {
@@ -49,6 +110,7 @@ pub struct Environment {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub(crate) astc: Option<AstcAsset>,
     pub yaw: f32,
 }
 
@@ -126,7 +188,22 @@ impl Environment {
                 .collect(),
             _ => anyhow::bail!("environment PNG must be RGB or RGBA"),
         };
+        let mut astc = t.astc_4x4;
+        if let Some(asset) = &mut astc {
+            ensure!(
+                asset.file.components().count() == 1
+                    && matches!(asset.file.components().next(), Some(Component::Normal(_)))
+                    && asset
+                        .rgb_min
+                        .iter()
+                        .zip(asset.rgb_max)
+                        .all(|(lo, hi)| *lo <= hi),
+                "invalid ASTC asset descriptor"
+            );
+            asset.file = texture_path.with_file_name(&asset.file);
+        }
         Ok(Self {
+            astc,
             id: m.id,
             sha256: t.sha256,
             width: t.width,
@@ -138,7 +215,14 @@ impl Environment {
 
     /// The min and max of each RGB channel bound every linear-filtered sample.
     pub fn linear_envelope(&self) -> [[f32; 3]; 2] {
-        let mut extrema = [[u8::MAX; 3], [u8::MIN; 3]];
+        // Both the PNG fallback and the decoded compressed mip chain must
+        // satisfy the material's contrast contract.
+        let mut extrema = self
+            .astc
+            .as_ref()
+            .map_or([[u8::MAX; 3], [u8::MIN; 3]], |asset| {
+                [asset.rgb_min, asset.rgb_max]
+            });
         for pixel in self.rgba.chunks_exact(4) {
             for (index, value) in pixel[..3].iter().copied().enumerate() {
                 extrema[0][index] = extrema[0][index].min(value);
@@ -155,5 +239,30 @@ impl Environment {
                 }
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ktx_mips_copy_complete_compressed_blocks_at_every_size() {
+        let mut ktx = b"\xabKTX 11\xbb\r\n\x1a\n".to_vec();
+        for word in [0x04030201u32, 0, 1, 0, 0x93D0, 0x1908, 8, 4, 0, 0, 1, 4, 0] {
+            ktx.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut expected = Vec::new();
+        for (level, size) in [32u32, 16, 16, 16].into_iter().enumerate() {
+            ktx.extend_from_slice(&size.to_le_bytes());
+            let data = vec![level as u8; size as usize];
+            ktx.extend_from_slice(&data);
+            expected.extend_from_slice(&data);
+        }
+        assert_eq!(unpack_astc_mips(&ktx, 8, 4).unwrap(), expected);
+        assert!(unpack_astc_mips(&ktx, 4, 2).is_err());
+        assert!(unpack_astc_mips(&ktx[..ktx.len() - 1], 8, 4).is_err());
+        ktx[28] = 0; // A linear ASTC format must never enter the sRGB sampler.
+        assert!(unpack_astc_mips(&ktx, 8, 4).is_err());
     }
 }

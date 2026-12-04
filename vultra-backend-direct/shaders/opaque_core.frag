@@ -37,6 +37,10 @@ Footprint core_footprint(vec3 plane,vec3 dx,vec3 dy) {
 #endif
 }
 void main() {
+    if (eye.draw.y == CONSTANT_TRIANGLE) {
+        colour=vec4(scene.constant_rgb[eye.draw.x].rgb,float(eye.draw.w!=0));
+        return;
+    }
     vec3 rx=dFdx(red_plane), ry=dFdy(red_plane), gx=dFdx(green_plane), gy=dFdy(green_plane), bx=dFdx(blue_plane), by=dFdy(blue_plane);
 #ifdef CONSTANT_COLOUR
     if (known_constant(eye.draw.x)) {colour=vec4(scene.constant_rgb[eye.draw.x].rgb,float(eye.draw.w!=0));return;}

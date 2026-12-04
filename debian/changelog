@@ -1,3 +1,11 @@
+xr-shell (0.3.28+lumen33) unstable; urgency=medium
+
+  * Reuse desktop scene plans and clip opaque optical work before drawing.
+  * Keep controller overlays separate and synchronize their colour and depth.
+  * Read compressed panoramic assets and specialize exact-identity reprojection.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 20:33:22 +0800
+
 xr-shell (0.3.28+lumen22) unstable; urgency=medium
 
   * Report requested and effective scan thread timer slack.

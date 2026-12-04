@@ -110,6 +110,14 @@ vec3 planar_hit(vec3 ray, Shape shape) {
 void main() {
     mat2 rot = mat2(eye.panel_rotation.xy, eye.panel_rotation.zw);
     gl_Position = vec4(rot * position_red.xy, intBitsToFloat(eye.draw.z), 1);
+#ifdef OPAQUE_CORE
+    if (eye.draw.y == CONSTANT_TRIANGLE) {
+        const vec2 triangle[3] = vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+        gl_Position.xy = triangle[gl_VertexIndex];
+        red_ray = green_ray = blue_ray = vec3(0.);
+        return;
+    }
+#endif
 #ifdef SKY_ONLY
     vec3 red_ray, green_ray, blue_ray;
 #endif

@@ -837,6 +837,7 @@ struct WarpUniform {
 #[derive(Default)]
 pub(crate) struct WarpStats {
     pub scan: crate::VisibilityStats,
+    pub identity_eyes: u32,
     pub focus_pixels: [u64; 2],
     pub hidden_pixels: [u64; 2],
 }
@@ -1092,6 +1093,8 @@ impl DirectRenderer {
                     }
                 }
             }
+            let identity = u.delta[..3].iter().all(|&value| value == 0.);
+            stats.identity_eyes += u32::from(identity);
             let offset = slot.stride * i as u64;
             slot.uniform
                 .write_at(offset as usize, unsafe { bytes(std::slice::from_ref(&u)) })?;
@@ -1155,6 +1158,11 @@ impl DirectRenderer {
                 );
                 d.cmd_bind_index_buffer(cmd, self.indices.handle, 0, vk::IndexType::UINT32);
                 let mut draw = |pipe: usize, clip: vk::Rect2D, first: u32, count: u32| {
+                    let pipe = match (identity, pipe) {
+                        (true, 21) => 45,
+                        (true, 23) => 46,
+                        _ => pipe,
+                    };
                     d.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,

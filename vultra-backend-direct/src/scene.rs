@@ -181,8 +181,10 @@ pub struct VisibilityStats {
     pub opaque_cores: usize,
     pub full_rgb_windows: usize,
     pub culled_scissor_pixels: u64,
+    pub union_culled_pixels: u64,
     pub opaque_colour_pixels: u64,
     pub constant_field_pixels: u64,
+    pub constant_triangle_pixels: u64,
     pub visible: usize,
     pub overwrites_panel: bool,
     pub optical_draws: usize,
@@ -194,6 +196,20 @@ pub struct VisibilityStats {
 }
 
 impl Scene {
+    /// Interior of a constant colour proof with room for a coarse fragment
+    /// crossing its boundary. The shader stored this rectangle in panel pixels.
+    pub(crate) fn constant_interiors(&self, surface: usize) -> impl Iterator<Item = vk::Rect2D> {
+        self.colour_rects[surface].into_iter().filter_map(|r| {
+            let [x, y, right, bottom] = r.map(|v| v as i32);
+            let (x, y) = (x + 4, y + 4);
+            let (width, height) = (right - 4 - x, bottom - 4 - y);
+            (width > 0 && height > 0).then_some(vk::Rect2D {
+                offset: vk::Offset2D { x, y },
+                extent: vk::Extent2D { width: width as u32, height: height as u32 },
+            })
+        })
+    }
+
     pub(crate) fn set_constant_colour(
         &mut self,
         i: usize,
@@ -352,5 +368,25 @@ impl Scene {
         }
         scene.settings[0] = surfaces.len() as f32;
         Ok((scene, sources))
+    }
+}
+
+#[cfg(test)]
+mod colour_rectangle_tests {
+    use super::*;
+
+    #[test]
+    fn constant_triangle_leaves_coarse_sample_guards_and_rounded_edges() {
+        let theme = AetherUniformBlock {
+            sky: [[0.; 4]; 3], glass: [0.; 4], foreground: [0.; 4],
+            accent: [0.; 4], optics: [0.; 4],
+        };
+        let (mut scene, _) = Scene::pack(&[], [[0.; 4]; MAX_SURFACES], &theme, None).unwrap();
+        scene.colour_rects[0] = [[19., 23., 744., 589.], [750., 20., 758., 35.]];
+        let rects: Vec<_> = scene.constant_interiors(0).collect();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].offset, vk::Offset2D { x: 23, y: 27 });
+        assert_eq!(rects[0].extent, vk::Extent2D { width: 717, height: 558 });
+        assert_eq!(scene.constant_interiors(1).count(), 0);
     }
 }

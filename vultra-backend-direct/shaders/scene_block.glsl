@@ -1,5 +1,9 @@
 #include "projection.glsl"
 const int MAX_SURFACES = 12;
+#if defined(OPAQUE_CORE) || defined(CONSTANT_COLOUR)
+// Reserved draw rank for a wholly certified opaque screen rectangle.
+const int CONSTANT_TRIANGLE = -2;
+#endif
 #include "surface.glsl"
 layout(set = 0, binding = 0, std140) uniform Scene {
     vec4 sky[3], glass, foreground, accent, optics, settings;

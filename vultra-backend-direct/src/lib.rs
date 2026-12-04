@@ -7,6 +7,7 @@ mod backend;
 mod companion;
 mod controllers;
 mod native;
+mod optical_columns;
 mod optical_indices;
 mod optical_occlusion;
 mod optical_opaque;
@@ -31,7 +32,7 @@ use ash::vk;
 pub use optical_tiles::{OpticalGrid, OpticalRegion};
 use projection::ProjectionFrame;
 use scene::Scene;
-use std::{io::Cursor, rc::Rc};
+use std::{io::Cursor, rc::{Rc, Weak}};
 use vultra_gpu::{Buffer, Gpu};
 
 const SLOTS: usize = 2;
@@ -72,7 +73,7 @@ struct Graphics {
     descriptors: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     atw: bool,
-    pipelines: [[vk::Pipeline; 45]; 2],
+    pipelines: [[vk::Pipeline; 47]; 2],
 }
 impl Drop for Graphics {
     fn drop(&mut self) {
@@ -105,7 +106,7 @@ impl Graphics {
             projection_sampler: vk::Sampler::null(),
             descriptors: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [[vk::Pipeline::null(); 45]; 2],
+            pipelines: [[vk::Pipeline::null(); 47]; 2],
         };
         let device = &g.gpu.device;
         let mut bindings = vec![
@@ -389,6 +390,8 @@ impl Graphics {
         if atw {
             variants.push((21, shader!("atw-mesh.spv"), fragment!("atw-background.spv")));
             variants.push((23, shader!("atw-focus-mesh.spv"), fragment!("atw-colour.spv")));
+            variants.push((45, shader!("atw-identity-mesh.spv"), fragment!("atw-identity-bg.spv")));
+            variants.push((46, shader!("atw-focus-only.spv"), fragment!("atw-identity-focus.spv")));
             variants.push((24, shader!("atw-focus-only.spv"), fragment!("atw-focus-colour.spv")));
         }
         for (slot, vert, (fragment, writes_opacity)) in variants {
@@ -396,7 +399,7 @@ impl Graphics {
                 .name(c"main")
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment);
-            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28 | 37) {
+            if !matches!(slot, 16 | 21 | 23 | 24 | 27 | 28 | 37 | 45 | 46) {
                 frag_stage = frag_stage.specialization_info(&specialization);
             }
             let stages = [
@@ -448,7 +451,25 @@ impl Graphics {
     }
 }
 
+#[derive(Default)]
+struct PlanBindings {
+    producer: Weak<DrawPlan>,
+    sets: Vec<vk::DescriptorSet>,
+    offsets: Vec<u32>,
+}
+
+impl PlanBindings {
+    fn retains(&self, plan: &DrawPlan) -> bool {
+        std::ptr::eq(self.producer.as_ptr(), plan)
+    }
+
+    fn descriptor(&self, draw: &OpticalDraw) -> (vk::DescriptorSet, u32) {
+        (self.sets[draw.set], self.offsets[draw.uniform])
+    }
+}
+
 struct Slot {
+    bindings: PlanBindings,
     gpu: Rc<Gpu>,
     pool: vk::DescriptorPool,
     capacity: usize,
@@ -475,6 +496,7 @@ impl Slot {
         let mut slot = Self {
             gpu: Rc::clone(gpu),
             pool: vk::DescriptorPool::null(),
+            bindings: PlanBindings::default(),
             capacity,
             uniform,
             stride,
@@ -516,16 +538,21 @@ struct OpticalDraw {
     pipeline: usize,
     desktop_rgba: bool,
     core: Option<(vk::Rect2D, u32, u32)>,
-    set: vk::DescriptorSet,
-    offset: u32,
+    set: usize,
+    uniform: usize,
     params: [i32; 4],
     scissor: vk::Rect2D,
     first: u32,
     count: u32,
 }
 
-#[derive(Clone)]
+// A job retains the source image views and samplers. Draws reference logical
+// indices only; descriptor sets and dynamic offsets belong to the retired slot.
+#[derive(Default)]
 struct DrawPlan {
+    set_count: usize,
+    uniforms: Vec<Scene>,
+    textures: Vec<(usize, u32, Texture)>,
     stats: VisibilityStats,
     plans: [Vec<OpticalDraw>; 2],
     camera_window: [Option<vk::Rect2D>; 2],
@@ -554,11 +581,20 @@ impl DrawPlan {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PlanProfile {
+    regions_ns: i64,
+    descriptors_ns: i64,
+    layers_ns: i64,
+    builds: u32,
+    binds: u32,
+}
+
 pub struct DirectRenderer {
-    // A descriptor pool and its uniforms belong to one retired display slot.
-    // A producer generation retains all scene inputs until its last strip.
-    producer_plans: [Option<(i64, DrawPlan)>; SLOTS],
-    producer_generation: Option<i64>,
+    // Populated only for an explicitly profiled isolated replay. Durations are
+    // scan-thread CPU time for visibility/partition, initial descriptors and
+    // remaining per-eye plan construction, respectively.
+    plan_profile: Option<PlanProfile>,
     native_probe: Option<i64>,
     native_timers: Option<[vultra_compositor::gpu_timing::Timer; SLOTS]>,
     native_samples: [Option<i64>; SLOTS],
@@ -568,6 +604,7 @@ pub struct DirectRenderer {
     grids: [OpticalGrid; 2],
     scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
+    columns: Option<optical_columns::Columns>,
     slots: Vec<Slot>,
     warp_slots:Vec<Slot>,
     producer_clip:Option<vk::Rect2D>,
@@ -681,6 +718,7 @@ impl DirectRenderer {
                 atw_periphery[eye]=(u32::try_from(start)?,u32::try_from(packed.len()-start)?);
             }
         }
+        let columns = panel_ranges.as_ref().map(|_| optical_columns::Columns::new(vertices, &mut packed)).transpose()?;
         let make_buffer = |usage, data: &[u8]| -> Result<Buffer> {
             let b = Buffer::host(Rc::clone(&gpu), data.len() as u64, usage)?;
             b.write(data)?;
@@ -710,8 +748,7 @@ impl DirectRenderer {
         } else {Vec::new()};
         Ok(Self {
             producer_clip:None,warp_slots,
-            producer_plans: Default::default(),
-            producer_generation: None,
+            plan_profile: None,
             native_probe: None,
             native_samples: [None; SLOTS],
             native_timers: None,
@@ -722,6 +759,7 @@ impl DirectRenderer {
             scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
+            columns,
             atw_periphery,
             atw_focus: None,
             slots,
@@ -757,9 +795,9 @@ impl DirectRenderer {
     pub(crate) fn retire(&mut self, slot: usize) -> Result<()> {
         if let Some(frame) = self.native_samples[slot].take()
             && let Some(timers) = &self.native_timers
-            && let Ok([sky, full]) = timers[slot].intervals(&mut [0; 3])
+            && let Ok([sky, full, copy, overlay]) = timers[slot].intervals(&mut [0; 5])
         {
-            eprintln!("DIRECT_NATIVE_TIMING frame={frame} sky_pass_ns={sky:.0} full_pass_ns={full:.0} incremental_surfaces_ns={:.0}", full - sky);
+            eprintln!("DIRECT_NATIVE_TIMING frame={frame} sky_pass_ns={sky:.0} full_pass_ns={full:.0} incremental_surfaces_ns={:.0} history_copy_ns={copy:.0} post_history_overlay_ns={overlay:.0}", full - sky);
         }
         // Sets from the old recording can retain handles in unvisited bindings
         // when a projection or DMA-BUF disappears from the next scene.
@@ -772,7 +810,6 @@ impl DirectRenderer {
     #[allow(clippy::too_many_arguments)]
     fn prepare_plan(
         &mut self,
-        slot: usize,
         eyes: &[Eye; 2],
         surfaces: &[Surface],
         theme: &AetherUniformBlock,
@@ -780,6 +817,9 @@ impl DirectRenderer {
         projections: Option<&ProjectionFrame>,
         camera: Option<&qsp1::StereoCamera>,
     ) -> Result<DrawPlan> {
+        let timing = self.plan_profile.is_some();
+        let stamp = || if timing { vultra_compositor::timeline::thread_cpu() } else { 0 };
+        let start_cpu = stamp();
         let (visible, mut stats) = Scene::visible(eyes, surfaces);
         let regions = [
             self.grids[0].regions(
@@ -795,63 +835,10 @@ impl DirectRenderer {
                 self.scene_optimizations.then_some(&mut stats.occluded[1]),
             )?,
         ];
-        let capacity = 2 + regions
-            .iter()
-            .flatten()
-            .map(|region| (region.surfaces.len() + projections.map_or(0, |p| p.count)).max(1))
-            .sum::<usize>();
-        let slot = &mut self.slots[slot];
-        if slot.capacity < capacity {
-            *slot = Slot::new(&self.graphics, capacity.next_power_of_two())?;
-        }
-        let device = &self.graphics.gpu.device;
-        unsafe { device.reset_descriptor_pool(slot.pool, vk::DescriptorPoolResetFlags::empty())?; }
-        let layouts = vec![self.graphics.descriptors; capacity];
-        let sets = unsafe {
-            device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(slot.pool)
-                    .set_layouts(&layouts),
-            )?
-        };
-        let uniform = [vk::DescriptorBufferInfo::default()
-            .buffer(slot.uniform.handle)
-            .range(size_of::<Scene>() as u64)];
-        let meshes = [self.graphics.companions.descriptor()];
-        let writes: Vec<_> = sets
-            .iter()
-            .flat_map(|&set| {
-                [
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                        .buffer_info(&uniform),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(9)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&meshes),
-                ]
-            })
-            .collect();
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
-        let bind = |set: vk::DescriptorSet, binding, texture: Texture| {
-            let image = [vk::DescriptorImageInfo::default()
-                .image_view(texture.view)
-                .sampler(texture.sampler)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            unsafe {
-                device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&image)],
-                    &[],
-                );
-            }
-        };
+        let regions_cpu = stamp();
+        let mut textures = Vec::new();
+        let mut bind = |set, binding, texture| textures.push((set, binding, texture));
+        let mut uniforms = Vec::new();
         let mut next = 0;
         let mut plans: [Vec<OpticalDraw>; 2] = Default::default();
         let mut camera_window = [None; 2];
@@ -877,8 +864,8 @@ impl DirectRenderer {
                 && !backdrop
                 && (camera.is_some() || panorama.is_some() || theme.sky != [[0.; 4]; 3])
             {
-                let set = sets[next];
-                let offset = u32::try_from(slot.stride * next as u64)?;
+                let set = next;
+                let uniform = uniforms.len();
                 next += 1;
                 let (mut scene, _) = Scene::pack(&[], [[0.; 4]; MAX_SURFACES], theme, panorama)?;
                 let pipeline = if let Some(c) = camera {
@@ -891,16 +878,14 @@ impl DirectRenderer {
                 } else {
                     0
                 };
-                slot.uniform.write_at(offset as usize, unsafe {
-                    bytes(std::slice::from_ref(&scene))
-                })?;
+                uniforms.push(scene);
                 let (first, count) = grid.full_range();
                 draws.push(OpticalDraw {
                     desktop_rgba: false,
                     pipeline,
                     core: None,
                     set,
-                    offset,
+                    uniform,
                     params: [0, 0, 0, if self.graphics.atw { 0 } else { -1 }],
                     scissor: area,
                     first,
@@ -950,7 +935,7 @@ impl DirectRenderer {
                 if backdrop && let Some(c) = camera {
                     scene.camera = c.eyes[eye_index];
                 }
-                let offset = u32::try_from(slot.stride * next as u64)?;
+                let uniform = uniforms.len();
                 if let Some(frame) = projections {
                     let mut layers = frame.projections[eye_index];
                     if fused {
@@ -958,10 +943,8 @@ impl DirectRenderer {
                     }
                     scene.set_projections(layers, frame.count);
                 }
-                slot.uniform.write_at(offset as usize, unsafe {
-                    bytes(std::slice::from_ref(&scene))
-                })?;
-                let sets = &sets[next..next + n + p];
+                uniforms.push(scene);
+                let first_set = next;
                 next += n + p;
                 let mut scissors = Vec::with_capacity(n);
                 for surface in &region.surfaces {
@@ -986,7 +969,8 @@ impl DirectRenderer {
                     scissors.push(rect);
                 }
                 let mut pipelines = Vec::with_capacity(n + p);
-                for (i, &set) in sets.iter().enumerate() {
+                for i in 0..n + p {
+                    let set = first_set + i;
                     if let Some(frame) = projections {
                         let first = frame.views[eye_index][0].0;
                         for (j, binding) in [7, 8].into_iter().enumerate() {
@@ -1184,8 +1168,8 @@ impl DirectRenderer {
                         desktop_rgba,
                         pipeline,
                         core,
-                        set: sets[i],
-                        offset,
+                        set: first_set + i,
+                        uniform,
                         params,
                         scissor,
                         first,
@@ -1237,7 +1221,12 @@ impl DirectRenderer {
                 }
             }
         }
-        Ok(DrawPlan { stats, plans, camera_window, covers })
+        if let Some(profile) = &mut self.plan_profile {
+            profile.regions_ns += regions_cpu - start_cpu;
+            profile.layers_ns += stamp() - regions_cpu;
+            profile.builds += 1;
+        }
+        Ok(DrawPlan { set_count: next, uniforms, textures, stats, plans, camera_window, covers })
     }
 
     /// The owner retires this slot's fence before reuse and retains image views,
@@ -1255,17 +1244,68 @@ impl DirectRenderer {
         extent: vk::Extent2D,
         begin: impl Fn(bool),
     ) -> Result<VisibilityStats> {
-        let plan = match (&self.producer_plans[slot], self.producer_generation) {
-            (Some((cached, plan)), Some(generation)) if *cached == generation => plan.clone(),
-            _ => {
-                self.producer_plans[slot] = None;
-                let plan = self.prepare_plan(slot, eyes, surfaces, theme, panorama, projections, camera)?;
-                if let Some(generation) = self.producer_generation {
-                    self.producer_plans[slot] = Some((generation, plan.clone()));
-                }
-                plan
+        let plan = self.prepare_plan(eyes, surfaces, theme, panorama, projections, camera)?;
+        self.bind_plan(slot, &plan)?;
+        self.record_bound_plan(cmd, slot, eyes, extent, &plan, begin)
+    }
+
+    fn record_band(&mut self, cmd: vk::CommandBuffer, slot: usize, eyes: &[Eye; 2],
+                   extent: vk::Extent2D, plan: &Rc<DrawPlan>, begin: impl Fn(bool)) -> Result<VisibilityStats> {
+        if !self.slots[slot].bindings.retains(plan) {
+            self.bind_plan(slot, plan)?;
+            self.slots[slot].bindings.producer = Rc::downgrade(plan);
+        }
+        self.record_bound_plan(cmd, slot, eyes, extent, plan, begin)
+    }
+
+    fn bind_plan(&mut self, index: usize, plan: &DrawPlan) -> Result<()> {
+        let start = self.plan_profile.map(|_| vultra_compositor::timeline::thread_cpu());
+        let slot = &mut self.slots[index];
+        slot.bindings.producer = Weak::new();
+        if slot.capacity < plan.set_count {
+            *slot = Slot::new(&self.graphics, plan.set_count.next_power_of_two())?;
+        }
+        let device = &self.graphics.gpu.device;
+        unsafe { device.reset_descriptor_pool(slot.pool, vk::DescriptorPoolResetFlags::empty())?; }
+        slot.bindings.offsets.clear();
+        for (i, scene) in plan.uniforms.iter().enumerate() {
+            let offset = u32::try_from(slot.stride * i as u64)?;
+            slot.uniform.write_at(offset as usize, unsafe { bytes(std::slice::from_ref(scene)) })?;
+            slot.bindings.offsets.push(offset);
+        }
+        slot.bindings.sets.clear();
+        if plan.set_count > 0 {
+            let layouts = vec![self.graphics.descriptors; plan.set_count];
+            slot.bindings.sets = unsafe { device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(slot.pool).set_layouts(&layouts),
+            )? };
+            let uniform = [vk::DescriptorBufferInfo::default().buffer(slot.uniform.handle).range(size_of::<Scene>() as u64)];
+            let meshes = [self.graphics.companions.descriptor()];
+            let images: Vec<_> = plan.textures.iter().map(|(_, _, t)| vk::DescriptorImageInfo::default()
+                .image_view(t.view).sampler(t.sampler).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
+            let sets = &slot.bindings.sets;
+            let mut writes = Vec::with_capacity(sets.len() * 2 + images.len());
+            for &set in sets {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&uniform));
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(9)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&meshes));
             }
-        };
+            for ((set, binding, _), image) in plan.textures.iter().zip(&images) {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(sets[*set]).dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(image)));
+            }
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+        if let (Some(profile), Some(start)) = (&mut self.plan_profile, start) {
+            profile.descriptors_ns += vultra_compositor::timeline::thread_cpu() - start;
+            profile.binds += 1;
+        }
+        Ok(())
+    }
+
+    fn record_bound_plan(&mut self, cmd: vk::CommandBuffer, slot: usize, eyes: &[Eye; 2],
+                         extent: vk::Extent2D, plan: &DrawPlan, begin: impl Fn(bool)) -> Result<VisibilityStats> {
         // A timestamp inside a Turnip GMEM pass sees only its last tile.
         // Time a separate sky-only pass with the same clipped draw plan,
         // then the entire original pass. Only the latter reaches scanout.
@@ -1275,7 +1315,7 @@ impl DirectRenderer {
         {
             let timers = self.native_timers.as_mut().unwrap();
             timers[slot].begin(cmd);
-            self.record_plan(cmd, eyes, extent, plan.clone(), &begin, true)?;
+            self.record_plan(cmd, slot, eyes, extent, plan, &begin, true)?;
             unsafe {
                 let d = &self.graphics.gpu.device;
                 d.cmd_end_render_pass(cmd);
@@ -1287,12 +1327,16 @@ impl DirectRenderer {
             self.native_timers.as_ref().unwrap()[slot].mark(cmd, 1);
             self.native_samples[slot] = Some(frame);
         }
-        self.record_plan(cmd, eyes, extent, plan, &begin, false)
+        self.record_plan(cmd, slot, eyes, extent, plan, &begin, false)
     }
 
-    fn record_plan(&self, cmd: vk::CommandBuffer, eyes: &[Eye; 2], extent: vk::Extent2D,
-                   plan: DrawPlan, begin: &impl Fn(bool), sky_only: bool) -> Result<VisibilityStats> {
-        let DrawPlan { mut stats, mut plans, camera_window, covers } = plan;
+    fn record_plan(&self, cmd: vk::CommandBuffer, slot: usize, eyes: &[Eye; 2], extent: vk::Extent2D,
+                   plan: &DrawPlan, begin: &impl Fn(bool), sky_only: bool) -> Result<VisibilityStats> {
+        let bindings = &self.slots[slot].bindings;
+        let mut stats = plan.stats;
+        let mut plans = plan.plans.clone();
+        let camera_window = &plan.camera_window;
+        let covers = &plan.covers;
         if let Some(strip) = self.producer_clip {
             for draw in plans.iter_mut().flatten() {
                 draw.core = draw.core.and_then(|(rect, first, count)| {
@@ -1318,6 +1362,7 @@ impl DirectRenderer {
         stats.overwrites_panel = panel_ranges.is_some();
         begin(stats.overwrites_panel);
         let mut emitted_draws = 0;
+        let mut emitted_indices = 0;
         for (eye_index, (eye, mut draws)) in eyes.iter().zip(plans).enumerate() {
             let area = eye.viewport;
             if let Some(ranges) = panel_ranges {
@@ -1370,7 +1415,8 @@ impl DirectRenderer {
             // A 16-bit depth code must distinguish each optical layer, including
             // the panel clear. Only ordered groups can use constant layer depth.
             let m = draws.len();
-            let mut emit = |d: &OpticalDraw, pipeline: usize, z: f32| unsafe {
+            let constant = optical_opaque::constant_piece(&draws, &plan.uniforms, self.producer_clip);
+            let mut emit_part = |d: &OpticalDraw, pipeline: usize, z: f32, uniform_triangle: bool| unsafe {
                 let clip=if let Some(region)=self.producer_clip {
                     let Some(hit)=intersect_scissor(d.scissor,region) else{return false}; hit
                 } else { d.scissor };
@@ -1387,21 +1433,28 @@ impl DirectRenderer {
                     vk::PipelineBindPoint::GRAPHICS,
                     self.graphics.pipelines[pass_index][shader],
                 );
+                let (set, offset) = bindings.descriptor(d);
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     layout,
                     0,
-                    &[d.set],
-                    &[d.offset],
+                    &[set],
+                    &[offset],
                 );
                 // Constant clip depth preserves the layer's D16 code with one
                 // viewport per eye. A density-map pass patches viewport state
                 // in every GMEM bin whenever a draw changes that state.
                 let mut params = d.params;
+                if uniform_triangle { params[1] = -2; }
                 params[2] = i32::from_ne_bytes(z.to_ne_bytes());
                 device.cmd_push_constants(cmd, layout, stages, 64, bytes(&params));
                 device.cmd_set_scissor(cmd, 0, &[clip]);
+                if uniform_triangle {
+                    device.cmd_draw(cmd, 3, 1, 0, 0);
+                    emitted_draws += 1;
+                    return true;
+                }
                 let mut range = (d.first, d.count);
                 if let Some(rows) = self.panel_ranges.as_ref().map(|r| &r[eye_index])
                 {
@@ -1412,25 +1465,42 @@ impl DirectRenderer {
                         range = (start, (first + count).min(d.first + d.count).saturating_sub(start));
                     }
                 }
+                if let Some(columns) = &self.columns { range = columns.clip(eye, clip, range); }
                 if range.1 > 0 {
+                    emitted_indices += u64::from(range.1);
                     device.cmd_draw_indexed(cmd, range.1, 1, range.0, 0, 0);
                     emitted_draws += 1;
                 }
                 range.1 > 0
             };
             let z = |i: usize| ((m - i) as f32 - 0.5) / (m + 1) as f32;
+            let mut emit = |i: usize, d: &OpticalDraw, pipeline: usize| {
+                if let Some((index, inner)) = constant
+                    && index == i && matches!(d.pipeline, 27 | 28)
+                {
+                    // Keep the original depth and painter position for all
+                    // pieces. Only the certified interior loses its native mesh.
+                    for scissor in outside_window(d.scissor, inner, eye.panel_rotation[2] != 0.) {
+                        emit_part(&OpticalDraw { scissor, ..*d }, pipeline, z(i), false);
+                    }
+                    let written = emit_part(&OpticalDraw { scissor: inner, ..*d }, pipeline, z(i), true);
+                    stats.constant_triangle_pixels += u64::from(inner.extent.width) * u64::from(inner.extent.height);
+                    written
+                } else {
+                    emit_part(d, pipeline, z(i), false)
+                }
+            };
             if !sky_only && panel_ranges.is_none() && m < u16::MAX as usize {
                 for (i, d) in draws.iter().enumerate().rev() {
                     if let Some((scissor, first, count)) = d.core {
                         let emitted = emit(
-                            &OpticalDraw {
+                            i, &OpticalDraw {
                                 scissor,
                                 first,
                                 count,
                                 ..*d
                             },
                             if d.pipeline == 22 { 37 } else { 16 },
-                            z(i),
                         );
                         stats.opaque_cores += usize::from(emitted);
                         stats.optical_draws += 1;
@@ -1439,10 +1509,11 @@ impl DirectRenderer {
                 }
             }
             for (i, d) in draws.iter().enumerate() {
-                if !sky_only || d.pipeline <= 2 { emit(d, d.pipeline, z(i)); }
+                if !sky_only || d.pipeline <= 2 { emit(i, d, d.pipeline); }
             }
         }
         stats.optical_draws = emitted_draws;
+        stats.submitted_indices = emitted_indices;
         Ok(stats)
     }
 }

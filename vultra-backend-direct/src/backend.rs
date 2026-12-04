@@ -37,10 +37,8 @@ impl Drop for Sampler {
 struct SceneJob {
     source: Source,
     eyes: [Eye; 2],
-    surfaces: Vec<Surface>,
-    theme: AetherUniformBlock,
-    panorama: Option<Panorama>,
-    projections: Option<crate::projection::ProjectionFrame>,
+    plan: Rc<super::DrawPlan>,
+    has_projections: bool,
     camera: Option<crate::qsp1::StereoCamera>,
     band: u32,
     count: u32,
@@ -53,6 +51,7 @@ pub struct Backend {
     atlas: Option<crate::atw::OpticalAtlas>,
     pub controller_visuals: u8,
     replay_native_trace: Option<std::path::PathBuf>,
+    trace_scan_cpu: bool,
     pub controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
     last_hand_mask: u8,
     replay_visuals: [Option<super::ControllerRay>; 2],
@@ -206,6 +205,7 @@ impl Backend {
             controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0, replay_visuals: [None; 2],
             atw,
             replay_native_trace: None,
+            trace_scan_cpu: std::env::var("XR_SHELL_SCAN_CPU_TIMING").as_deref() == Ok("1"),
             job: None,
             band_budget: Default::default(),
             strip_timers: std::array::from_fn(|_| vultra_compositor::gpu_timing::Timer::with_enabled(Rc::clone(&gpu), display.atw)),
@@ -682,8 +682,15 @@ impl Backend {
             unsafe { device.cmd_begin_render_pass(f.cmd, &info, vk::SubpassContents::INLINE) };
         };
         let begin = |overwrite| begin_area(overwrite, panel);
+        let trace_cpu = self.trace_scan_cpu && self.display.isolated_replay();
+        let cpu = || if trace_cpu { timeline::thread_cpu() } else { 0 };
+        self.renderer.plan_profile = trace_cpu.then(super::PlanProfile::default);
+        let first_cpu = cpu();
         let (mut flags, poses) = self.display.latch()?;
         let mut latch_ns = timeline::now();
+        let first_latched_cpu = cpu();
+        let (mut new_job_cpu, mut band_record_cpu, mut band_copy_cpu) = (0, 0, 0);
+        let (mut relatch_cpu, mut scan_record_cpu) = (0, 0);
         let projections = if poses.is_some() {
             self.display.projections()?
         } else {
@@ -869,7 +876,7 @@ impl Backend {
                 && !recent_history && !probing_with_history;
             self.retire_recovery = reuse_fallback && copy_native_history && !immersive
                 && projections.is_none() && !camera_selected
-                && self.job.as_ref().is_none_or(|job| job.projections.is_none() && job.camera.is_none());
+                && self.job.as_ref().is_none_or(|job| !job.has_projections && job.camera.is_none());
             let capturing = copy_native_history || produce;
             let clear = if self.atw.is_some() && capturing {
                 self.renderer
@@ -896,12 +903,12 @@ impl Backend {
             };
             let stats = if let Some((old, view)) = reuse {
                 if produce {
+                    let start = cpu();
                     let along_x = eyes[0].panel_rotation[2] != 0.;
                     let side = if along_x { extent.width } else { extent.height };
-                    let plan = self.renderer.prepare_plan(slot, &eyes, &surfaces, &theme, panorama,
-                                                          projections.as_ref(), camera.as_ref())?;
+                    let plan = Rc::new(self.renderer.prepare_plan(&eyes, &surfaces, &theme, panorama,
+                                                                  projections.as_ref(), camera.as_ref())?);
                     self.band_budget.observe_scene(plan.band_work(along_x,side), full_cost);
-                    self.renderer.producer_plans[slot] = Some((f.id, plan));
                     let count = self.band_budget.band_count(
                         physical, full_cost, projections.is_some() || camera_selected,
                     );
@@ -919,16 +926,15 @@ impl Backend {
                     self.job = Some(SceneJob {
                         source,
                         eyes,
-                        surfaces: surfaces.clone(),
-                        theme,
-                        panorama,
-                        projections,
+                        plan,
+                        has_projections: projections.is_some(),
                         camera,
                         band: 0,
                         count,
                         edges,
                     });
                     self.display.hold_inputs(true);
+                    new_job_cpu = cpu() - start;
                 }
                 if let Some(job) = &mut self.job {
                     // Follow the calibrated native mesh rows. Both eyes then
@@ -947,28 +953,21 @@ impl Backend {
                         region.offset.y = start as i32;
                         region.extent.height = width;
                     }
-                    self.renderer.producer_generation = Some(job.source.frame);
                     self.renderer.producer_clip = Some(region);
                     self.strip_timers[slot].begin(f.cmd);
-                    let strip_stats = self.renderer.record(
-                        f.cmd,
-                        slot,
-                        &job.eyes,
-                        &job.surfaces,
-                        &job.theme,
-                        job.panorama,
-                        job.projections.as_ref(),
-                        job.camera.as_ref(),
-                        extent,
+                    let start_cpu = cpu();
+                    let strip_stats = self.renderer.record_band(
+                        f.cmd, slot, &job.eyes, extent, &job.plan,
                         |overwrite| begin_area(overwrite, region),
                     )?;
                     unsafe {
                         device.cmd_end_render_pass(f.cmd);
                     }
-                    self.renderer.producer_generation = None;
+                    band_record_cpu = cpu() - start_cpu;
                     self.renderer.producer_clip = None;
                     job.band += 1;
                     let complete = job.band == job.count;
+                    let start_cpu = cpu();
                     self.atw.as_mut().unwrap().copy(
                         f.cmd,
                         scan.as_ref().unwrap().image,
@@ -977,6 +976,7 @@ impl Backend {
                         region,
                         complete,
                     );
+                    band_copy_cpu = cpu() - start_cpu;
                     band_report = Some((job.source.frame, job.band, job.count, strip_stats, start, end));
                     self.strip_timers[slot].mark(f.cmd, 1);
                     timed_strip = Some(crate::band_budget::Strip { start, end, extent: side });
@@ -989,6 +989,7 @@ impl Backend {
                 // tracker packets. Sample again immediately before the scan draw.
                 let mut warp_pose = poses;
                 if band_report.is_some() {
+                    let start_cpu = cpu();
                     let (latest_flags, latest) = self.display.latch()?;
                     // The first latch already certified this scan. A missing second
                     // packet must not invalidate it or discard the completed strip.
@@ -1002,7 +1003,9 @@ impl Backend {
                     let status = scan.as_mut().unwrap();
                     status.sensor_sample_ns = sample.sensor_sample_ns;
                     status.tracker_packets = sample.tracker_packets;
+                    relatch_cpu = cpu() - start_cpu;
                 }
+                let start_cpu = cpu();
                 let latest_eyes = self.eyes(warp_pose);
                 hands = read_hands();
                 begin(true);
@@ -1011,6 +1014,7 @@ impl Backend {
                     self.atlas.as_ref().unwrap(), 1,
                     focus.as_ref(), panorama, &theme, extent,
                 )?;
+                scan_record_cpu = cpu() - start_cpu;
                 warped = Some(old);
                 warp_stats.scan
             } else {
@@ -1020,7 +1024,8 @@ impl Backend {
                 self.display.hold_inputs(self.job.is_some());
                 fresh = Some(source);
                 self.last_native_latch = latch_ns;
-                self.renderer
+                let start_cpu = cpu();
+                let native_stats = self.renderer
                     .record(
                         f.cmd,
                         slot,
@@ -1033,7 +1038,9 @@ impl Backend {
                         extent,
                         begin,
                     )
-                    .context("record direct optical mesh")?
+                    .context("record direct optical mesh")?;
+                scan_record_cpu = cpu() - start_cpu;
+                native_stats
             };
             (stats, companion)
         } else {
@@ -1047,6 +1054,7 @@ impl Backend {
             self.last_head = None;
             (crate::VisibilityStats::default(), None)
         };
+        let end_scan_cpu = cpu();
         let visible_hands = hands.iter().enumerate().fold(0u8, |mask, (i,h)| mask | (u8::from(h.is_some()) << i));
         let controller_eyes = scan_poses.map(|poses| self.eyes(poses));
         let draw_hands = || {
@@ -1075,15 +1083,29 @@ impl Backend {
             let info = vk::RenderPassBeginInfo::default().render_pass(controller.pass)
                 .framebuffer(self.display.controller_target(f.image_index)?).render_area(area).clear_values(&clear);
             unsafe {
-                device.cmd_pipeline_barrier(f.cmd, vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)], &[], &[]);
+                // Reload completed panel colour and order reuse of any shared D16 view.
+                // After a history copy the panel transfer read must also finish
+                // before this pass transitions the scanout image and writes it.
+                use vk::{AccessFlags as A, PipelineStageFlags as S};
+                let depth = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+                let stages = S::COLOR_ATTACHMENT_OUTPUT | depth;
+                let mut src_stages = stages;
+                let mut src_access = A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                if copy_native_history {
+                    src_stages |= S::TRANSFER;
+                    src_access |= A::TRANSFER_READ;
+                }
+                let barrier = vk::MemoryBarrier::default().src_access_mask(src_access)
+                    .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE |
+                                     A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+                device.cmd_pipeline_barrier(f.cmd, src_stages, stages, vk::DependencyFlags::empty(),
+                    &[barrier], &[], &[]);
                 device.cmd_begin_render_pass(f.cmd, &info, vk::SubpassContents::INLINE);
             }
             draw_hands();
             unsafe { device.cmd_end_render_pass(f.cmd); }
         }
+        let end_hands_cpu = cpu();
         if query.is_some() {
             self.controllers.as_mut().unwrap().submitted_queries(slot, visible_hands, self.controller_visuals);
         }
@@ -1104,12 +1126,12 @@ impl Backend {
 
             if let Some((source, band, count, stats, start, end)) = band_report {
                 eprintln!(
-                    "DIRECT_ATW_BAND scan={} source={} band={} total={} published={} start={} end={} draws={} opaque_cores={} culled_scissor_px={}",
+                    "DIRECT_ATW_BAND scan={} source={} band={} total={} published={} start={} end={} draws={} opaque_cores={} culled_scissor_px={} union_culled_px={}",
                     f.id,
                     source,
                     band,
                     count,
-                    u8::from(band == count), start, end, stats.optical_draws, stats.opaque_cores, stats.culled_scissor_pixels
+                    u8::from(band == count), start, end, stats.optical_draws, stats.opaque_cores, stats.culled_scissor_pixels, stats.union_culled_pixels
                 );
             }
             let src = warped.or(fresh);
@@ -1128,7 +1150,7 @@ impl Backend {
                 )?;
             }
             eprintln!(
-                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} reuse_reject_mask={} native_probe={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={}",
+                "DIRECT_ATW frame={} mode={} source_frame={} source_prediction_ns={} prediction_ns={} source_latch_ns={} latch_ns={} tracked={} completed_frame={} completed_ns={} gpu_valid={} completed_gpu_ns={} counter_valid={} vblank={} sensor_sample_ns={} tracker_packets={} source_sensor_ns={} source_packets={} angle_degrees={:.6} reuse_fallback={} reuse_reject_mask={} native_probe={} focus_original={} focus_core_left_px={} focus_core_right_px={} scene_revision={} source_revision={} hidden_left_px={} hidden_right_px={} ffr_available={} ffr_enabled={} history_copy={} warp_identity_eyes={}",
                 f.id,
                 if warped.is_some() {
                     "warp"
@@ -1175,14 +1197,21 @@ impl Backend {
                 warp_stats.hidden_pixels[1],
                 u8::from(self.display.ffr_available),
                 u8::from(self.display.ffr_enabled),
-                u8::from(copy_native_history)
+                u8::from(copy_native_history), warp_stats.identity_eyes
             );
+        }
+        if let Some(profile) = self.renderer.plan_profile {
+            let total = cpu() - first_cpu;
+            let telemetry = total - (end_hands_cpu - first_cpu);
+            eprintln!("DIRECT_SCAN_CPU frame={} total_ns={} first_latch_ns={} new_job_ns={} band_record_ns={} band_copy_ns={} relatch_ns={} scan_record_ns={} history_and_hands_ns={} telemetry_ns={} plan_regions_ns={} plan_descriptors_ns={} plan_layers_ns={} plan_builds={} plan_binds={}",
+                f.id, total, first_latched_cpu - first_cpu, new_job_cpu, band_record_cpu, band_copy_cpu,
+                relatch_cpu, scan_record_cpu, end_hands_cpu - end_scan_cpu, telemetry, profile.regions_ns, profile.descriptors_ns, profile.layers_ns, profile.builds, profile.binds);
         }
         self.display.present()?;
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} full_rgb_windows={} culled_scissor_px={} opaque_colour_px={} constant_field_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} full_rgb_windows={} culled_scissor_px={} union_culled_px={} opaque_colour_px={} constant_field_px={} constant_triangle_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} companion_model={} companion_halo={}",
             f.id,
             u8::from(immersive),
             u8::from(immersive && !pure),
@@ -1209,8 +1238,10 @@ impl Backend {
             stats.opaque_cores,
             stats.full_rgb_windows,
             stats.culled_scissor_pixels,
+            stats.union_culled_pixels,
             stats.opaque_colour_pixels,
             stats.constant_field_pixels,
+            stats.constant_triangle_pixels,
             stats.optical_draws,
             stats.ordered_draws,
             stats.submitted_indices,

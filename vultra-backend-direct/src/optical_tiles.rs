@@ -1626,8 +1626,7 @@ mod order_tests {
                 overlap(&eye, full, faces[0], faces[1]),
                 Overlap::Crossing
             ));
-            let mut tile = Tile::empty();
-            tile.uv = full;
+            let tile = Tile { uv: full, start: 0, end: 3, ..Tile::empty() };
             let r = region(&eye, tile, eye.viewport, &faces, None);
             if shapes.len() == 2 {
                 let draws = r.plane_draws.as_ref().expect("true two-window split");

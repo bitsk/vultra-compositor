@@ -26,6 +26,9 @@ planar-band-mesh.spv mesh.vert -DLAYER_DRAW -DPLANAR_DRAW -DDEPTH_BAND
 fused-planar.spv layer.frag -DFUSED_PROJECTION -DPLANAR_DRAW -DHAS_DEPTH -DTEXTURE_INPUT
 projection-with-sky.spv layer.frag -DFUSED_PROJECTION -DWINDOW_BACKDROP -DPLANAR_DRAW -DHAS_DEPTH -DTEXTURE_INPUT
 atw-mesh.spv atw.vert
+atw-identity-mesh.spv atw_identity.vert
+atw-identity-bg.spv atw_identity.frag
+atw-identity-focus.spv atw.frag -DIDENTITY_HISTORY
 atw-colour.spv atw.frag
 atw-background.spv atw_background.frag
 atw-focus-colour.spv atw_focus.frag

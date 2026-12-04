@@ -650,8 +650,8 @@ fn export_gtk_optical_occlusion() {
                 desktop_rgba: false,
                 pipeline: 0,
                 core: None,
-                set: vk::DescriptorSet::null(),
-                offset: 0,
+                set: 0,
+                uniform: 0,
                 params: [2, -1, 0, -1],
                 scissor: eye.viewport,
                 first,
@@ -675,8 +675,8 @@ fn export_gtk_optical_occlusion() {
                     22
                 },
                 core: None,
-                set: <vk::DescriptorSet as vk::Handle>::from_raw(i as u64 + 1),
-                offset: 0,
+                set: i + 1,
+                uniform: 0,
                 params: [i as i32, -1, 0, -1],
                 scissor,
                 first,
@@ -722,4 +722,42 @@ fn export_gtk_optical_occlusion() {
         )
         .unwrap();
     }
+}
+
+
+#[test]
+fn producer_bands_reuse_geometry_and_resolve_only_their_own_descriptors() {
+    use ash::vk::Handle;
+    use std::rc::{Rc, Weak};
+
+    let first_job = Rc::new(DrawPlan::default());
+    let next_job = Rc::new(DrawPlan::default());
+    let mut slots = [PlanBindings::default(), PlanBindings::default()];
+    let draw = OpticalDraw {
+        pipeline: 10, desktop_rgba: true, core: None, set: 1, uniform: 0,
+        params: [0; 4], scissor: vk::Rect2D::default(), first: 0, count: 4,
+    };
+    let mut bindings_created = 0;
+    for (band, (slot, job)) in [(0, &first_job), (1, &first_job), (0, &first_job),
+                                (1, &next_job), (0, &next_job)].into_iter().enumerate() {
+        let bindings = &mut slots[slot];
+        if !bindings.retains(job) {
+            bindings_created += 1;
+            let set = vk::DescriptorSet::from_raw(10 + band as u64);
+            bindings.sets = vec![vk::DescriptorSet::null(), set];
+            bindings.offsets = vec![256 * slot as u32];
+            bindings.producer = Rc::downgrade(job);
+        }
+        let (set, offset) = bindings.descriptor(&draw);
+        assert_eq!(set.as_raw(), [10, 11, 10, 13, 14][band]);
+        assert_eq!(offset, 256 * slot as u32);
+    }
+    assert_eq!(bindings_created, 4);
+    // A native draw resets this slot's pool, even if a producer is pending.
+    slots[0].producer = Weak::new();
+    assert!(!slots[0].retains(&next_job));
+    assert!(slots[1].retains(&next_job));
+    drop(next_job);
+    assert!(slots[1].producer.upgrade().is_none());
+    assert!(!slots[1].retains(&first_job));
 }

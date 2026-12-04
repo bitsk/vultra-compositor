@@ -1845,7 +1845,11 @@ impl Atlas {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(
                         vk::ImageUsageFlags::TRANSFER_DST
-                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | if format == vk::Format::ASTC_4X4_SRGB_BLOCK {
+                                vk::ImageUsageFlags::empty()
+                            } else {
+                                vk::ImageUsageFlags::TRANSFER_SRC
+                            }
                             | vk::ImageUsageFlags::SAMPLED,
                     )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),

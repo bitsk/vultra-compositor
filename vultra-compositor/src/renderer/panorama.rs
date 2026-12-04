@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{Atlas, colour_layers, colour_range, generate_mips, image_barrier, mip_count};
-use crate::environment::Environment;
+use crate::environment::{Environment, astc_level_bytes};
 use anyhow::{Result, ensure};
 use ash::vk;
 use std::{path::Path, rc::Rc};
@@ -12,6 +12,7 @@ pub struct PanoramaTexture {
     sampler: vk::Sampler,
     yaw: f32,
     pixels: Option<Vec<u8>>,
+    astc: bool,
     upload: Option<(usize, Buffer)>,
     bytes_uploaded: u64,
 }
@@ -22,25 +23,70 @@ impl PanoramaTexture {
     }
 
     pub fn from_environment(gpu: Rc<Gpu>, env: Environment) -> Result<Self> {
-        let features = unsafe {
-            gpu.instance
-                .get_physical_device_format_properties(gpu.physical, vk::Format::R8G8B8A8_SRGB)
-        };
-        ensure!(
-            features.optimal_tiling_features.contains(
-                vk::FormatFeatureFlags::BLIT_SRC
-                    | vk::FormatFeatureFlags::BLIT_DST
-                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-            ),
-            "sRGB equirectangular images require linearly filtered mip blits"
-        );
         let levels = mip_count(env.width, env.height);
+        let astc_format = vk::Format::ASTC_4X4_SRGB_BLOCK;
+        let astc_usable = env.astc.is_some()
+            && unsafe {
+                let features = gpu
+                    .instance
+                    .get_physical_device_format_properties(gpu.physical, astc_format);
+                features
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+                    && gpu
+                        .instance
+                        .get_physical_device_image_format_properties(
+                            gpu.physical,
+                            astc_format,
+                            vk::ImageType::TYPE_2D,
+                            vk::ImageTiling::OPTIMAL,
+                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                            vk::ImageCreateFlags::empty(),
+                        )
+                        .is_ok_and(|p| {
+                            p.max_extent.width >= env.width
+                                && p.max_extent.height >= env.height
+                                && p.max_mip_levels >= levels
+                        })
+            };
+        let (format, pixels, reason) =
+            if let Some(asset) = env.astc.as_ref().filter(|_| astc_usable) {
+                (astc_format, asset.read(env.width, env.height)?, "packaged")
+            } else {
+                let format = vk::Format::R8G8B8A8_SRGB;
+                let f = unsafe {
+                    gpu.instance
+                        .get_physical_device_format_properties(gpu.physical, format)
+                };
+                ensure!(
+                    f.optimal_tiling_features.contains(
+                        vk::FormatFeatureFlags::BLIT_SRC
+                            | vk::FormatFeatureFlags::BLIT_DST
+                            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                    ),
+                    "sRGB equirectangular images require linearly filtered mip blits"
+                );
+                (
+                    format,
+                    env.rgba,
+                    if env.astc.is_some() {
+                        "unsupported_format"
+                    } else {
+                        "png_only"
+                    },
+                )
+            };
+        eprintln!(
+            "PANORAMA_TEXTURE theme={} format={format:?} levels={levels} upload_bytes={} source={reason}",
+            env.id,
+            pixels.len()
+        );
         let image = Atlas::with_levels(
             gpu,
             env.width,
             env.height,
             levels,
-            vk::Format::R8G8B8A8_SRGB,
+            format,
             vk::ComponentMapping::default(),
         )?;
         let sampler = unsafe {
@@ -52,8 +98,6 @@ impl PanoramaTexture {
                     .address_mode_u(vk::SamplerAddressMode::REPEAT)
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    // Panorama shaders specify their LOD. No derivative-based
-                    // anisotropic footprint is required for these samples.
                     .max_lod((levels - 1) as f32),
                 None,
             )?
@@ -62,7 +106,8 @@ impl PanoramaTexture {
             image,
             sampler,
             yaw: env.yaw,
-            pixels: Some(env.rgba),
+            pixels: Some(pixels),
+            astc: astc_usable,
             upload: None,
             bytes_uploaded: 0,
         })
@@ -110,24 +155,59 @@ impl PanoramaTexture {
                 &[],
                 &[barrier],
             );
+            let mut offset = 0;
+            let copies: Vec<_> = (0..if self.astc { self.image.levels } else { 1 })
+                .map(|level| {
+                    let width = (extent.width >> level).max(1);
+                    let height = (extent.height >> level).max(1);
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(colour_layers().mip_level(level))
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        });
+                    offset += u64::from(astc_level_bytes(width, height));
+                    region
+                })
+                .collect();
             gpu.device.cmd_copy_buffer_to_image(
                 cmd,
                 staging.handle,
                 self.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(colour_layers())
-                    .image_extent(extent)],
+                &copies,
             );
-            generate_mips(
-                gpu,
-                cmd,
-                self.image.image,
-                extent.width,
-                extent.height,
-                self.image.levels,
-                None,
-            );
+            if self.astc {
+                let ready = image_barrier(
+                    self.image.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                )
+                .subresource_range(colour_range().level_count(self.image.levels));
+                gpu.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[ready],
+                );
+            } else {
+                generate_mips(
+                    gpu,
+                    cmd,
+                    self.image.image,
+                    extent.width,
+                    extent.height,
+                    self.image.levels,
+                    None,
+                );
+            }
         }
         self.bytes_uploaded = staging.size;
         self.upload = Some((slot, staging));

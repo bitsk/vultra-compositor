@@ -2,15 +2,20 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "source_color.glsl"
+#include "sample_plane.glsl"
+#ifndef IDENTITY_HISTORY
 layout(location=0) in vec2 history_uv[3];
-layout(location=3) in vec3 focus_uv[3];
 layout(location=6) in vec2 lens_uv[3];
+#endif
+layout(location=3) in vec3 focus_uv[3];
 layout(set=0,binding=0,std140) uniform Warp {
     vec4 delta, rotation, fov, panel_rotation, eye_rect;
     vec4 focus_right, focus_down, focus_offset, origin;
     ivec4 grid; vec4 sky; vec4 sky_colours[3];
 } warp;
+#ifndef IDENTITY_HISTORY
 #include "atw_disocclusion.glsl"
+#endif
 layout(set=0,binding=1) uniform sampler2D history;
 layout(set=0,binding=3) uniform sampler2D original_focus;
 layout(location=0) out vec4 colour;
@@ -27,33 +32,41 @@ void main() {
             vec3 direct;
             for(int c=0;c<3;c++) {
                 vec3 h=focus_uv[c];vec2 uv=h.xy/h.z;
-                float v=textureGrad(original_focus,uv,(grad_x[c].xy-uv*grad_x[c].z)/h.z,
-                                    (grad_y[c].xy-uv*grad_y[c].z)/h.z)[c];
+                float v=sample_plane(original_focus, Footprint(uv, (grad_x[c].xy-uv*grad_x[c].z)/h.z,
+                                                             (grad_y[c].xy-uv*grad_y[c].z)/h.z))[c];
                 direct[c]=premult_channel(v,1.,warp.grid.w);
             }
             colour=vec4(direct,1.);return;
         }
     }
+#ifndef IDENTITY_HISTORY
     bool unity=dot(warp.delta.xyz,warp.delta.xyz)==0.;
     if (!unity && !inside(lens_uv[0]) && !inside(lens_uv[1]) && !inside(lens_uv[2])) {
         colour=vec4(0.,0.,0.,1.);
         return;
     }
-    vec3 rgb;
     vec2 half_texel=.5/vec2(textureSize(history,0));
+#else
+    vec4 panel=texelFetch(history,ivec2(gl_FragCoord.xy),0);
+#endif
+    vec3 rgb;
     for (int c=0;c<3;c++) {
         vec3 h=focus_uv[c],dx=grad_x[c],dy=grad_y[c];
         vec2 uv=h.xy/max(h.z,1.e-8);
+#ifndef IDENTITY_HISTORY
         vec2 old=history_uv[c];
+#ifndef IDENTITY_HISTORY
         if (!unity && (!inside(old) || !inside(lens_uv[c]))) {
             rgb[c]=visible_sky(c,lens_uv[c]);
             continue;
         }
+#endif
         vec2 sample_uv=clamp(warp.eye_rect.xy+old*warp.eye_rect.zw,
                              warp.eye_rect.xy+half_texel,warp.eye_rect.xy+warp.eye_rect.zw-half_texel);
         vec4 panel=unity
             ? texelFetch(history,ivec2(gl_FragCoord.xy),0)
             : textureLod(history,sample_uv,0.);
+#endif
         rgb[c]=panel[c];
         if (warp.grid.w!=0 && panel.a>=1. && h.z>0. && inside(uv)) {
             vec2 du=(dx.xy-uv*dx.z)/h.z, dv=(dy.xy-uv*dy.z)/h.z;
@@ -62,7 +75,7 @@ void main() {
             float edge=min(max(q.x,q.y),0.)+length(max(q,0.))-warp.focus_offset.w;
             float footprint=max(length(du*logical),length(dv*logical));
             if (edge < -2.*max(footprint,1.e-4)) {
-                vec4 t=textureGrad(original_focus,uv,du,dv);
+                vec4 t=sample_plane(original_focus, Footprint(uv,du,dv));
                 if (t.a==1.) rgb[c]=premult_channel(t[c],1.,warp.grid.w);
             }
         }
