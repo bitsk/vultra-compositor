@@ -373,6 +373,7 @@ fn pointer_geometry(desktop:&Desktop, origin:[f32;3], direction:[f32;3])->Geomet
         let rotation = user_facing(point, add(point, normal));
         let diameter = 0.005 * distance;
         Geometry {
+            footer_plane: None,
             source: SurfaceSource::AnalyticGlass,
             id: SOURCE.into(),
             frame: Frame::new(point, [diameter; 2], [32.; 2], rotation),

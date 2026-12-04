@@ -419,6 +419,7 @@ impl<E: Encoder> Backend<E> {
                 }
             };
             surfaces.push(Surface {
+                footer_plane: None,
                 frame: item.frame,
                 corner_radius_px: item.radius,
                 island: None,

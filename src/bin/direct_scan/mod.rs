@@ -39,7 +39,7 @@ struct Snapshot {
     visuals: u8,
     replay_hands: Option<(u64, [xr_component_ipc::debug_replay::Hand; 2])>,
     controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
-    geometry: Vec<Geometry>,
+    geometry: Arc<Vec<Geometry>>,
     pixels: Option<Vec<Pixels>>,
     focus: Option<String>,
     sky: Sky,
@@ -68,7 +68,7 @@ impl Snapshot {
     }
     fn invalidates(&self, previous: &Self) -> bool {
         let avatar = |c: CompanionScene<'_>| (c.model, c.dock, c.focus, c.progress, c.fullscreen);
-        self.geometry != previous.geometry
+        (!Arc::ptr_eq(&self.geometry, &previous.geometry) && self.geometry != previous.geometry)
             || self.focus != previous.focus
             || self.sky != previous.sky
             || self.generated != previous.generated
@@ -120,7 +120,7 @@ fn produce(
         .transpose()?;
 
     let mut last = Instant::now();
-    let mut geometry = Vec::new();
+    let mut geometry = Arc::new(Vec::new());
     let mut previous_pixels: BTreeMap<String, Panel> = BTreeMap::new();
     let mut rays = [None; 2];
     let mut origin = 0;
@@ -186,7 +186,7 @@ fn produce(
             .map(|(_, layout)| layout);
         if moved || changed == Some(true) || origin_changed {
             origin_changed = false;
-            geometry = d.panel_poses();
+            geometry = Arc::new(d.panel_poses().into_iter().filter(|g| g.source != hyperspace_scene::SurfaceSource::ShadowMask).collect());
         }
         let mut snapshot = geometry.clone();
         if let Some(reticle) = host
@@ -194,9 +194,9 @@ fn produce(
             .zip(fb.head)
             .and_then(|(h, pose)| h.reticle(&d, pose))
         {
-            snapshot.push(reticle);
+            Arc::make_mut(&mut snapshot).push(reticle);
         }
-        if let Some(cursor)=hid.as_ref().zip(fb.head).and_then(|(s,p)|s.reticle(&d,p)){snapshot.push(cursor);}
+        if let Some(cursor)=hid.as_ref().zip(fb.head).and_then(|(s,p)|s.reticle(&d,p)){Arc::make_mut(&mut snapshot).push(cursor);}
         let (sky, generated) = match d.aether_theme() {
             Some(AetherTheme::Generated { block, .. }) => (Sky::Clear, Some(*block)),
             Some(AetherTheme::Official { id }) => (

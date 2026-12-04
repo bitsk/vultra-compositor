@@ -120,6 +120,7 @@ impl Meshes {
                 0.12
             };
         Surface {
+            footer_plane: None,
             frame: Frame::new(
                 pose.position,
                 [2. * radius; 2],

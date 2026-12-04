@@ -20,6 +20,7 @@ fn island(curve: f32) -> Vec<Surface> {
     (0..2)
         .flat_map(|row| {
             (0..8).map(move |col| Surface {
+                footer_plane: None,
                 frame: parent.curved_rect([col as f32 * 200., row as f32 * 400., 200., 400.], 0.),
                 texture: None,
                 island: Some(IslandPatch::new(7, true)),
@@ -35,6 +36,7 @@ fn island(curve: f32) -> Vec<Surface> {
 #[test]
 fn companion_fusion_uses_the_concentric_enclosing_halo() {
     let surface = |radius, progress| Surface {
+        footer_plane: None,
         effect: SurfaceEffect::Mesh { radius, root: 0, progress, opacity: 0.8 },
         ..island(0.)[0]
     };
@@ -129,6 +131,7 @@ fn coincident_colour_sources_keep_front_coverage_and_distinct_underlay() {
     }
     front.coverage.update([64, 64], &pixels, &[[0, 0, 64, 64]]);
     let back = Surface {
+        footer_plane: None,
         texture: Some(Texture {
             chroma: None,
             view: vk::ImageView::from_raw(2),
@@ -318,6 +321,7 @@ fn export_island_readback_scenes() -> anyhow::Result<()> {
             let mut parent = frame(x, -5., 2., 1.);
             parent.curve = curve;
             let bare = Surface {
+                footer_plane: None,
                 frame: parent,
                 texture: None,
                 island: None,
@@ -328,6 +332,7 @@ fn export_island_readback_scenes() -> anyhow::Result<()> {
                 coverage: Default::default(),
             };
             let window = |frame, descriptor| Surface {
+                footer_plane: None,
                 frame,
                 texture: Some(Texture {
                     chroma: None,

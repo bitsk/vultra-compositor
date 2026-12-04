@@ -116,6 +116,7 @@ fn export_single_windows(prefix: &str, grids: &[OpticalGrid; 2], half: u32) -> R
         .collect();
         fs::write(format!("{prefix}-{name}.sky-shape"), shape)?;
         let surface = Surface {
+            footer_plane: None,
             frame,
             texture: None,
             island: None,
@@ -185,6 +186,7 @@ fn export_tiles(
     let fixture: Vec<_> = (0..8)
         .flat_map(|y| {
             (0..12).map(move |x| Surface {
+                footer_plane: None,
                 frame: Frame::new(
                     [(x as f32 - 5.5) * 0.15, (y as f32 - 3.5) * 0.21, -1.],
                     [0.14, 0.2],

@@ -287,6 +287,7 @@ fn export_rectilinear_stereo_with_alpha_and_explicit_reuse() -> Result<()> {
     };
     backend.present(&scene)?;
     let glass = Geometry {
+        footer_plane: None,
         source: SurfaceSource::AnalyticGlass,
         id: "visible-panel".into(),
         frame: Frame {
@@ -403,6 +404,7 @@ fn continuous_va_stereo() -> Result<()> {
         )?;
         let mut backend = Backend::new(gpu, [160, 240], format, profile, views, None, encoder)?;
         let mut panel = Geometry {
+            footer_plane: None,
             source: SurfaceSource::AnalyticGlass,
             id: "glass".into(),
             frame: Frame::new([0., 0., -0.85], [0.3, 0.3], [60., 60.], [0.; 3]),

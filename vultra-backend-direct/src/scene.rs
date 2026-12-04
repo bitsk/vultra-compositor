@@ -88,6 +88,7 @@ impl IslandPatch {
 
 #[derive(Clone, Copy)]
 pub struct Surface {
+    pub footer_plane: Option<usize>,
     pub frame: Frame,
     pub corner_radius_px: f32,
     /// Shared material coordinates for adjacent, undecorated analytical patches.
@@ -174,6 +175,7 @@ pub(crate) struct Scene {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibilityStats {
     pub outside_both_eyes: usize,
+    pub depth_planes: usize,
     pub joined_static_patches: usize,
     pub occluded: [usize; 2],
     pub generic_windows: usize,
@@ -276,6 +278,8 @@ impl Scene {
             }
         }
         stats.visible = visible.len();
+        let mut footer_ids = std::collections::BTreeSet::new();
+        stats.depth_planes = visible.iter().filter(|s| s.footer_plane.is_none_or(|id| footer_ids.insert(id))).count();
         (visible, stats)
     }
     pub(crate) fn pack(

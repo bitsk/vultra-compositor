@@ -526,6 +526,110 @@ fn depth_groups(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) ->
     // Edges run from nearer to farther. Crossing pairs require both edges.
     // The two DFS passes yield strongly connected components in painter order
     // (near to far). Only a component with a cycle needs per-fragment ranks.
+    if candidates
+        .iter()
+        .filter(|p| p.1.footer_plane.is_some())
+        .nth(1)
+        .is_none()
+    {
+        return primitive_depth_groups(eye, uv, candidates);
+    }
+    let mut members = Vec::<Vec<usize>>::new();
+    let mut planes = std::collections::BTreeMap::new();
+    for (i, (_, surface)) in candidates.iter().copied().enumerate() {
+        let group = surface.footer_plane.map_or(members.len(), |key| {
+            *planes.entry(key).or_insert(members.len())
+        });
+        if group == members.len() {
+            members.push(Vec::new());
+        }
+        members[group].push(i);
+    }
+    if members.len() == candidates.len() {
+        return primitive_depth_groups(eye, uv, candidates);
+    }
+    let bounds: Vec<_> = members
+        .iter()
+        .map(|group| {
+            let mut b = Bounds::empty();
+            for &i in group {
+                b.point(candidates[i].0.uv.lo);
+                b.point(candidates[i].0.uv.hi);
+            }
+            b
+        })
+        .collect();
+    let mut forward = vec![Vec::new(); members.len()];
+    let mut reverse = forward.clone();
+    for (j, right) in members.iter().enumerate() {
+        for (i, left) in members[..j].iter().enumerate() {
+            if !bounds[i].includes(&bounds[j]) {
+                continue;
+            }
+            let (mut near, mut far) = (false, false);
+            for &a in left {
+                for &b in right {
+                    let (first, second) = (a.min(b), a.max(b));
+                    match overlap(eye, uv, candidates[first], candidates[second]) {
+                        Overlap::Disjoint => {}
+                        Overlap::Ordered { a_nearer } if a_nearer == (a == first) => near = true,
+                        Overlap::Ordered { .. } => far = true,
+                        Overlap::Crossing => {
+                            near = true;
+                            far = true;
+                        }
+                    }
+                }
+            }
+            if near {
+                forward[i].push(j);
+                reverse[j].push(i);
+            }
+            if far {
+                forward[j].push(i);
+                reverse[i].push(j);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for component in components(&forward, &reverse) {
+        if let [group] = component.as_slice() {
+            let indices = &members[*group];
+            if indices.len() == 1 {
+                result.push(vec![indices[0]]);
+            } else {
+                // Preserve the primitive tie-break at shared antialiased edges.
+                let leaves: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
+                result.extend(
+                    primitive_depth_groups(eye, uv, &leaves)
+                        .into_iter()
+                        .map(|group| group.into_iter().map(|i| indices[i]).collect()),
+                );
+            }
+        } else {
+            // Another surface spans this sheet. Refine its connected component
+            // using the original primitive ordering and exact ray intersections.
+            let mut indices: Vec<_> = component
+                .iter()
+                .flat_map(|&g| members[g].iter().copied())
+                .collect();
+            indices.sort_unstable();
+            let subset: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
+            result.extend(
+                primitive_depth_groups(eye, uv, &subset)
+                    .into_iter()
+                    .map(|group| group.into_iter().map(|i| indices[i]).collect()),
+            );
+        }
+    }
+    result
+}
+
+fn primitive_depth_groups(
+    eye: &Eye,
+    uv: Bounds,
+    candidates: &[&(Projection, Surface)],
+) -> Vec<Vec<usize>> {
     let n = candidates.len();
     let mut forward = vec![Vec::new(); n];
     let mut reverse = vec![Vec::new(); n];
@@ -546,6 +650,11 @@ fn depth_groups(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) ->
             }
         }
     }
+    components(&forward, &reverse)
+}
+
+fn components(forward: &[Vec<usize>], reverse: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = forward.len();
     fn finish(i: usize, graph: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
         if std::mem::replace(&mut seen[i], true) {
             return;
@@ -558,14 +667,14 @@ fn depth_groups(eye: &Eye, uv: Bounds, candidates: &[&(Projection, Surface)]) ->
     let mut order = Vec::with_capacity(n);
     let mut seen = vec![false; n];
     for i in 0..n {
-        finish(i, &forward, &mut seen, &mut order);
+        finish(i, forward, &mut seen, &mut order);
     }
     seen.fill(false);
     let mut groups = Vec::new();
     for i in order.into_iter().rev() {
         if !seen[i] {
             let mut group = Vec::new();
-            finish(i, &reverse, &mut seen, &mut group);
+            finish(i, reverse, &mut seen, &mut group);
             // Input order remains the deterministic equal-depth tie breaker.
             group.sort_unstable();
             groups.push(group);
@@ -1571,6 +1680,7 @@ mod order_tests {
         let mut frame = Frame::new(center, [1.2, 1.0], [1600., 900.], [0., yaw, 0.]);
         frame.curve = curve;
         Surface {
+            footer_plane: None,
             frame,
             texture: None,
             coverage: AlphaCoverage::default(),
@@ -1597,6 +1707,38 @@ mod order_tests {
             lo: [0.; 2],
             hi: [1.; 2],
         };
+        // Three independent windows each have two controls on their own sheet.
+        // A tilted window crosses the middle sheet. On every non-disjoint pair
+        // contraction must preserve the order (or true cycle) of the full graph.
+        let mut sheets = Vec::new();
+        for (owner, x) in [-0.65, 0., 0.65].into_iter().enumerate() {
+            for dx in [-0.1, 0.1] {
+                let mut leaf = surface([x + dx, 0., -1.2], 0., 0.);
+                leaf.frame.size = [0.17, 0.12];
+                leaf.footer_plane = Some(owner);
+                sheets.push(leaf);
+            }
+        }
+        sheets.push(surface([0., 0., -1.2], 32., 0.));
+        let items: Vec<_> = sheets.iter().map(|&s| (projected(&eye, s.frame), s)).collect();
+        let leaves: Vec<_> = items.iter().collect();
+        let positions = |groups: Vec<Vec<usize>>| {
+            let mut positions = vec![usize::MAX; leaves.len()];
+            for (group, indices) in groups.into_iter().enumerate() {
+                for index in indices { assert_eq!(positions[index], usize::MAX); positions[index] = group; }
+            }
+            assert!(!positions.contains(&usize::MAX));
+            positions
+        };
+        let base = positions(primitive_depth_groups(&eye, full, &leaves));
+        let grouped = positions(depth_groups(&eye, full, &leaves));
+        for j in 0..leaves.len() {
+            for i in 0..j {
+                if !matches!(overlap(&eye, full, leaves[i], leaves[j]), Overlap::Disjoint) {
+                    assert_eq!(base[i].cmp(&base[j]), grouped[i].cmp(&grouped[j]));
+                }
+            }
+        }
         let mut surround = [
             surface([-0.8, 0., -1.6], -25., 0.),
             surface([0., 0., -1.8], 0., 0.),
