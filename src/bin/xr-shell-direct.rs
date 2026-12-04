@@ -206,8 +206,16 @@ fn set_scheduler(fifo: Option<i32>) -> Result<()> {
         if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1_u64, 0_u64, 0_u64, 0_u64) } < 0 {
             return Err(std::io::Error::last_os_error()).context("set scan thread timer slack");
         }
+        // The kernel clears timer slack on transition to FIFO. It can accept
+        // PR_SET_TIMERSLACK while keeping this thread's effective slack at zero.
+        let timer_slack_ns = unsafe {
+            libc::prctl(libc::PR_GET_TIMERSLACK, 0_u64, 0_u64, 0_u64, 0_u64)
+        };
+        if timer_slack_ns < 0 {
+            return Err(std::io::Error::last_os_error()).context("read scan thread timer slack");
+        }
         eprintln!(
-            "DIRECT_SCHED requested=FIFO granted=true priority={priority} timer_slack_ns=1 tid={}",
+            "DIRECT_SCHED requested=FIFO granted=true priority={priority} timer_slack_requested_ns=1 timer_slack_ns={timer_slack_ns} tid={}",
             unsafe { libc::gettid() }
         );
     }

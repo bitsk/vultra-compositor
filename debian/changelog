@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen22) unstable; urgency=medium
+
+  * Report requested and effective scan thread timer slack.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 11:53:27 +0800
+
 xr-shell (0.3.28+lumen21) unstable; urgency=medium
 
   * Set the realtime scan thread timer slack before entering the display loop.
