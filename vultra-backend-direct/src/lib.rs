@@ -1200,8 +1200,6 @@ impl DirectRenderer {
                         count,
                     });
                     stats.optical_draws += 1;
-                    stats.split_draws += usize::from(rank >= 1 << 28);
-                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                     stats.full_rgb_windows += usize::from(matches!(pipeline, 34..=36));
                     stats.generic_windows += usize::from(pipeline == 4);
                     stats.planar_windows += usize::from(matches!(pipeline, 10 | 22));
@@ -1415,8 +1413,6 @@ impl DirectRenderer {
                         stats.sky_pixels[eye_index] += pixels;
                         stats.surface_pixels[eye_index] -= pixels;
                         stats.optical_draws += 1;
-                    stats.split_draws += usize::from(rank >= 1 << 28);
-                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                         stats.submitted_indices += u64::from(count);
                     }
                 }
@@ -1501,6 +1497,8 @@ impl DirectRenderer {
                 }
                 if let Some(columns) = &self.columns { range = columns.clip(eye, clip, range); }
                 if range.1 > 0 {
+                    stats.split_draws += usize::from(matches!(shader, 38..=42 | 44));
+                    stats.rank_draws += usize::from(matches!(shader, 5..=8 | 13 | 29 | 30));
                     emitted_indices += u64::from(range.1);
                     device.cmd_draw_indexed(cmd, range.1, 1, range.0, 0, 0);
                     emitted_draws += 1;
@@ -1538,8 +1536,6 @@ impl DirectRenderer {
                         );
                         stats.opaque_cores += usize::from(emitted);
                         stats.optical_draws += 1;
-                    stats.split_draws += usize::from(rank >= 1 << 28);
-                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                         stats.submitted_indices += u64::from(count);
                     }
                 }
