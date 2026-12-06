@@ -1200,6 +1200,8 @@ impl DirectRenderer {
                         count,
                     });
                     stats.optical_draws += 1;
+                    stats.split_draws += usize::from(rank >= 1 << 28);
+                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                     stats.full_rgb_windows += usize::from(matches!(pipeline, 34..=36));
                     stats.generic_windows += usize::from(pipeline == 4);
                     stats.planar_windows += usize::from(matches!(pipeline, 10 | 22));
@@ -1413,6 +1415,8 @@ impl DirectRenderer {
                         stats.sky_pixels[eye_index] += pixels;
                         stats.surface_pixels[eye_index] -= pixels;
                         stats.optical_draws += 1;
+                    stats.split_draws += usize::from(rank >= 1 << 28);
+                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                         stats.submitted_indices += u64::from(count);
                     }
                 }
@@ -1534,6 +1538,8 @@ impl DirectRenderer {
                         );
                         stats.opaque_cores += usize::from(emitted);
                         stats.optical_draws += 1;
+                    stats.split_draws += usize::from(rank >= 1 << 28);
+                    stats.rank_draws += usize::from(matches!(pipeline, 5..=8 | 13 | 29 | 30));
                         stats.submitted_indices += u64::from(count);
                     }
                 }

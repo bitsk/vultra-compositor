@@ -1212,7 +1212,7 @@ impl Backend {
         self.last_companion = warped.map_or(companion, |s| s.presentation);
         self.frames += 1;
         eprintln!(
-            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} full_rgb_windows={} culled_scissor_px={} union_culled_px={} opaque_colour_px={} constant_field_px={} constant_triangle_px={} draws={} ordered_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} depth_planes={} companion_model={} companion_halo={}",
+            "DIRECT_FRAME frame_id={} opaque_app={} system_overlay={} nv12={} image={} predicted_ns={} period_ns={} latch_ns={} pose_flags={} overwrite_panel={} visible={} panel_upload_bytes={} copy_regions={} sky_upload_bytes={} joined_static={} occluded_l={} occluded_r={} generic_windows={} planar_windows={} opaque_cores={} full_rgb_windows={} culled_scissor_px={} union_culled_px={} opaque_colour_px={} constant_field_px={} constant_triangle_px={} draws={} ordered_draws={} split_draws={} rank_draws={} submitted_indices={} busiest_region={} transition_ms={} surface_px_l={} surface_px_r={} sky_px_l={} sky_px_r={} depth_planes={} companion_model={} companion_halo={}",
             f.id,
             u8::from(immersive),
             u8::from(immersive && !pure),
@@ -1245,6 +1245,8 @@ impl Backend {
             stats.constant_triangle_pixels,
             stats.optical_draws,
             stats.ordered_draws,
+            stats.split_draws,
+            stats.rank_draws,
             stats.submitted_indices,
             stats.busiest_region,
             now.duration_since(self.changed).as_millis(),

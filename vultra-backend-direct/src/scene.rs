@@ -191,6 +191,8 @@ pub struct VisibilityStats {
     pub overwrites_panel: bool,
     pub optical_draws: usize,
     pub ordered_draws: usize,
+    pub split_draws: usize,
+    pub rank_draws: usize,
     pub submitted_indices: u64,
     pub busiest_region: usize,
     pub surface_pixels: [u64; 2],
