@@ -310,6 +310,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         );
     }
     let mut d = desktop(&o, feedback, &supported)?;
+    d.density = capability.desktop_density(display.info.eyes[0].viewport[2]);
     d.observe_view_bounds([-half_fov, half_fov])?;
     if let Some(input) = &host {
         d.host_focus(input.captured())?;

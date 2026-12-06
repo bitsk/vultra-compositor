@@ -96,12 +96,14 @@ fn produce(
     window: Option<u32>,
     initial: Sky,
     fov: [f32; 2],
+    density: hyperspace_scene::backend::DesktopDensity,
     requests: Receiver<Feedback>,
     input: Receiver<Vec<PhysicalInput>>,
     replies: SyncSender<Snapshot>,
     pulses: SyncSender<physical_select::Pulse>,
 ) -> Result<()> {
     let mut d = desktop(o, feedback, supported)?;
+    d.density = density;
     let mut host = window.map(HostInput::attach).transpose()?;
     if let Some(host) = &host {
         d.host_focus(host.captured())?;
@@ -283,6 +285,7 @@ pub(super) fn run(
     fov: [f32; 2],
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    let density = backend.capabilities().desktop_density(display.info.eyes[0].viewport[2]);
     let window = o.xcb.then(|| display.xcb_window()).transpose()?;
     let (requests, reader) = mpsc::sync_channel(1);
     let (input, batches) = mpsc::sync_channel(1);
@@ -293,7 +296,7 @@ pub(super) fn run(
             .name("XR scene producer".into())
             .spawn_scoped(scope, || {
                 produce(
-                    &o, feedback, &supported, window, initial, fov, reader, batches, writer, pulses,
+                    &o, feedback, &supported, window, initial, fov, density, reader, batches, writer, pulses,
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
