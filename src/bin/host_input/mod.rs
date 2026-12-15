@@ -15,6 +15,11 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+pub enum GlassesKey {
+    Recenter,
+    Exit,
+}
+
 pub struct HostInput {
     connection: RustConnection,
     window: Window,
@@ -26,6 +31,8 @@ pub struct HostInput {
     keys: [u8; 32],
     button: Option<u32>,
     angles: [f32; 2],
+    glasses: bool,
+    shortcut: Option<GlassesKey>,
 }
 
 impl HostInput {
@@ -102,6 +109,8 @@ impl HostInput {
             keys: [0; 32],
             button: None,
             angles: [0.; 2],
+            glasses: false,
+            shortcut: None,
         };
         if input.connection.get_input_focus()?.reply()?.focus == window {
             input.capture()?;
@@ -111,6 +120,14 @@ impl HostInput {
 
     pub fn captured(&self) -> bool {
         self.captured
+    }
+
+    pub fn enable_glasses_keys(&mut self) {
+        self.glasses = true;
+    }
+
+    pub fn take_shortcut(&mut self) -> Option<GlassesKey> {
+        self.shortcut.take()
     }
 
     fn select_relative_motion(&self, enabled: bool) -> Result<()> {
@@ -336,6 +353,19 @@ impl HostInput {
             return Ok(());
         }
         *bits ^= mask;
+        if self.glasses && matches!(evdev, 1 | 88) {
+            if pressed {
+                if evdev == 1 {
+                    self.shortcut = Some(GlassesKey::Exit);
+                } else if self.shortcut.is_none() {
+                    self.angles = [0.; 2];
+                    desktop.cancel_pointer(SOURCE, "desktop recentered");
+                    self.button = None;
+                    self.shortcut = Some(GlassesKey::Recenter);
+                }
+            }
+            return Ok(());
+        }
         desktop.host_key(u32::from(evdev), pressed)
     }
 

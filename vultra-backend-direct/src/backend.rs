@@ -131,7 +131,7 @@ impl Backend {
         let gpu = display.gpu()?;
         let streams = DmabufStream::new(Rc::clone(&gpu), AlphaView::Unorm, true);
         let (vertices, indices) = display.mesh();
-        let renderer = DirectRenderer::new(
+        let mut renderer = DirectRenderer::new(
             Rc::clone(&gpu),
             [display.info.render_pass, display.overwrite_target(0)?.0],
             vertices,
@@ -144,6 +144,7 @@ impl Backend {
             camera_path.is_some(),
             display.atw,
         )?;
+        renderer.mirrored = display.mirrored();
         let policy = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -164,7 +165,7 @@ impl Backend {
                 .map_err(anyhow::Error::msg)
         };
         let profile = DeviceCapabilityProfile {
-            form_factor: FormFactor::StandaloneHmd,
+            form_factor: if display.additive { FormFactor::TetheredArGlasses } else { FormFactor::StandaloneHmd },
             tracking_dof: if display.info.position_tracking_supported != 0 {
                 TrackingDof::Six
             } else {
@@ -172,7 +173,7 @@ impl Backend {
             },
             horizontal: angle(f[1], f[0])?,
             vertical: angle(f[2], f[3])?,
-            supported_blend_modes: vec![BlendMode::Opaque],
+            supported_blend_modes: vec![if display.additive { BlendMode::Additive } else { BlendMode::Opaque }],
             input_capabilities: if host_keyboard_pointer {
                 vec![Input::HostKeyboardPointer]
             } else {
@@ -180,7 +181,7 @@ impl Backend {
             },
         };
         let tiles = PanelImages::new(Rc::clone(&gpu));
-        let initial = preset(initial_sky).uniform();
+        let initial = if display.additive { AetherPreset::Jingtou } else { preset(initial_sky) }.uniform();
         let panorama = panorama_path
             .map(|p| PanoramaTexture::load(Rc::clone(&gpu), p))
             .transpose()?;
@@ -331,6 +332,7 @@ impl Backend {
     }
 
     fn uniform(&self, sky: Sky) -> AetherUniformBlock {
+        if self.display.additive { return AetherPreset::Jingtou.uniform(); }
         if sky == Sky::Lingtou {
             return self.passthrough_material;
         }
@@ -358,7 +360,11 @@ impl Backend {
             let [x, y, w, h] = o.viewport;
             Eye {
                 rotation: poses[i].rotation,
-                origin: poses[i].position,
+                origin: if self.renderer.mirrored {
+                    std::array::from_fn(|j| (poses[0].position[j] + poses[1].position[j]) * 0.5)
+                } else {
+                    poses[i].position
+                },
                 fov: o.tan_fov,
                 panel_rotation: o.rotation,
                 viewport: vk::Rect2D {

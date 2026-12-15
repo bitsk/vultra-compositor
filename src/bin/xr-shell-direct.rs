@@ -38,6 +38,7 @@ fn update_clients(streams: &mut DmabufStream, d: &mut Desktop) -> Result<()> {
 struct Options {
     desktop: PathBuf,
     xcb: bool,
+    ar: bool,
     atw: bool,
     ffr: bool,
     replay: Option<PathBuf>,
@@ -57,6 +58,7 @@ impl Options {
         let mut args = std::env::args().skip(1);
         let mut desktop = None;
         let mut xcb = false;
+        let mut ar = false;
         let mut atw = false;
         let mut ffr = true;
         let mut replay = false;
@@ -78,9 +80,11 @@ impl Options {
             match arg.as_str() {
                 "--desktop-socket" => desktop = Some(value()?.into()),
                 "--target" => {
-                    xcb = match value()?.as_str() {
-                        "xcb" => true,
-                        "kms" => false,
+                    (xcb, ar) = match value()?.as_str() {
+                        "xcb" => (true, false),
+                        "kms" => (false, false),
+                        "ar-window" => (true, true),
+                        "ar-dp" => (false, true),
                         other => bail!("unknown display target {other}"),
                     }
                 }
@@ -113,6 +117,12 @@ impl Options {
             panorama.is_none() || aether_environments.is_none(),
             "--panorama and --aether-environments select different environment sources"
         );
+        if ar {
+            ensure!(!atw && !openxr && !replay && !clear_background && panorama.is_none()
+                && camera.is_none() && aether_environments.is_none(),
+                "AR requires physical tracking and the additive Jingtou desktop");
+            ffr = false;
+        }
         let desktop: PathBuf = desktop.context("--desktop-socket is required")?;
         ensure!(!replay_native_scenes || replay, "native replay measurement requires isolated inputs");
         let replay = if replay {
@@ -141,6 +151,7 @@ impl Options {
             replay,
             replay_native_scenes,
             xcb,
+            ar,
             atw,
             ffr,
             validation,
@@ -165,10 +176,10 @@ fn desktop(
     if !o.clear_background {
         d.configure_aether(
             AetherTheme::Official {
-                id: AetherPreset::Qingkong,
+                id: if o.ar { AetherPreset::Jingtou } else { AetherPreset::Qingkong },
             },
             supported,
-            true,
+            !o.ar,
         )?;
     }
     d.single_window_trial = o.single_window;
@@ -229,7 +240,15 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     if o.fifo.is_some() && unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) } < 0 {
         return Err(std::io::Error::last_os_error()).context("clear ambient capabilities before spawning workers");
     }
-    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw, o.ffr, o.fifo.is_some())?;
+    let display = Display::open_with_atw(o.xcb, o.validation, stats, o.atw, o.ffr, o.fifo.is_some(), o.ar)?;
+    let mut companion = vultra_backend_ar_dp::Companion::default();
+    if o.ar {
+        if !o.xcb {
+            companion.attach(vultra_backend_ar_dp::ArDisplay::from_direct(&display)?)?;
+        }
+        eprintln!("AR_DISPLAY layout={} blend=additive theme=aether.jingtou",
+            if display.mirrored() { "mirror" } else { "sbs" });
+    }
     if let Some(dir) = &o.replay {
         display.attach_replay(dir)?;
     }
@@ -237,11 +256,17 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         display.start_openxr_clients()?;
     }
     let mut host = if o.xcb && !o.atw {
-        Some(HostInput::attach(display.xcb_window()?)?)
+        let window = display.xcb_window()?;
+        let mut input = HostInput::attach(window)?;
+        if o.ar {
+            eprintln!("AR_WINDOW id={window} recenter=F12 exit=Escape");
+            input.enable_glasses_keys();
+        }
+        Some(input)
     } else {
         None
     };
-    let initial_sky = if o.clear_background {
+    let initial_sky = if o.clear_background || o.ar {
         Sky::Clear
     } else {
         Sky::Qingkong
@@ -251,7 +276,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         o.panorama.as_deref(),
         o.camera.as_deref(),
         initial_sky,
-        o.xcb,
+        o.xcb || o.ar,
     )?;
     if o.replay_native_scenes && let Some(dir) = &o.replay {
         backend.measure_native_replay(dir.join("motion.trace"));
@@ -273,7 +298,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         o.xcb || feedback.is_some(),
         "direct KMS device has no verified DMA-BUF timeline formats"
     );
-    let mut supported = vec![AetherPreset::Qingkong];
+    let mut supported = vec![if o.ar { AetherPreset::Jingtou } else { AetherPreset::Qingkong }];
     for (sky, theme) in [
         (Sky::Liuxia, AetherPreset::Liuxia),
         (Sky::Xingye, AetherPreset::Xingye),
@@ -311,7 +336,11 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     }
     let mut d = desktop(&o, feedback, &supported)?;
     d.density = capability.desktop_density(display.info.eyes[0].viewport[2]);
-    d.observe_view_bounds([-half_fov, half_fov])?;
+    if let Some(output) = companion.display() {
+        output.configure_layout(&mut d)?;
+    } else {
+        d.observe_view_bounds([-half_fov, half_fov])?;
+    }
     if let Some(input) = &host {
         d.host_focus(input.captured())?;
     } else {
@@ -322,11 +351,15 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     let mut physical = physical_select::Seat::default();
     let mut home = physical_select::Home::default();
     let mut last = Instant::now();
+    let mut last_tracked = last;
     let mut geometry = Vec::new();
     let mut restore_serial = d.aether_restore_serial();
     set_scheduler(o.fifo)?;
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) && o.frames.is_none_or(|end| backend.frames < end) {
+            if o.ar && !o.xcb {
+                ensure!(!companion.poll_disconnect()?, "AR display lease lost");
+            }
             let now = Instant::now();
             let dt = now.duration_since(last).as_secs_f32();
             last = now;
@@ -338,15 +371,33 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             update_clients(&mut backend.streams, &mut d)?;
             let mut moved = d.animate(dt) || recentered;
             if let Some((pos, q)) = backend.last_head {
+                last_tracked = now;
                 d.observe_horizon_head(pos, q);
                 d.observe_view_bounds([-half_fov, half_fov])?;
                 moved |= d.update_head(pos, q, dt);
             } else {
+                ensure!(!o.ar || now.duration_since(last_tracked).as_secs() < 2,
+                    "AR orientation tracking unavailable for two seconds");
                 d.invalidate_horizon_head();
             }
             if let Some(hid)=&mut hid {hid.poll(&mut d,backend.last_head)?;}
             if let Some(host) = &mut host {
                 host.poll(&mut d, backend.last_head, host_fov)?;
+                match host.take_shortcut() {
+                    Some(host_input::GlassesKey::Exit) => break,
+                    Some(host_input::GlassesKey::Recenter) => {
+                        if display.recenter() {
+                            backend.invalidate_scene()?;
+                            backend.last_head = None;
+                            physical.recenter(&mut d);
+                            eprintln!("AR_RECENTER yaw");
+                            moved = true;
+                        } else {
+                            eprintln!("AR recenter requires a recent tracked horizontal gaze");
+                        }
+                    }
+                    None => {}
+                }
             } else {
                 physical.poll(&display, &mut d, backend.last_head.is_some())?;
             }
@@ -373,7 +424,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                         AetherPreset::Liuxia => Sky::Liuxia,
                         AetherPreset::Xingye => Sky::Xingye,
                         AetherPreset::Lingtou => Sky::Lingtou,
-                        AetherPreset::Jingtou => unreachable!("additive optics are not advertised"),
+                        AetherPreset::Jingtou => Sky::Clear,
                     },
                     None,
                 ),

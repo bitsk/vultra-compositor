@@ -1130,6 +1130,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "vultra-backend-ar-dp",
  "vultra-backend-direct",
  "vultra-compositor",
  "vultra-gpu",

@@ -23,6 +23,7 @@ default = ["input-avatars"]
 input-avatars = ["dep:xr-input-avatars", "vultra-compositor/input-avatars"]
 
 [dependencies]
+vultra-backend-ar-dp = { path = "vultra-backend-ar-dp" }
 vultra-gpu = { path = "vultra-gpu" }
 vultra-backend-direct = { path = "vultra-backend-direct" }
 xr-input-avatars = { path = "../xr-input-avatars", optional = true }

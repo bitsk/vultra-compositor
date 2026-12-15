@@ -131,6 +131,7 @@ pub struct Display {
     >,
     handle: Handle,
     pub atw: bool,
+    pub additive: bool,
     pub ffr_available: bool,
     pub ffr_enabled: bool,
     hold_inputs: Option<unsafe extern "C" fn(Handle, u32)>,
@@ -161,7 +162,7 @@ fn check(code: i32, operation: &str) -> Result<()> {
 
 impl Display {
     pub fn open(xcb: bool, validate: bool, stats: Arc<ValidationStats>) -> Result<Rc<Self>> {
-        Self::open_with_atw(xcb, validate, stats, false, true, false)
+        Self::open_with_atw(xcb, validate, stats, false, true, false, false)
     }
     pub fn open_with_atw(
         xcb: bool,
@@ -170,6 +171,7 @@ impl Display {
         atw: bool,
         ffr: bool,
         realtime: bool,
+        additive: bool,
     ) -> Result<Rc<Self>> {
         unsafe {
             let lib = Library::new("libvultra-direct.so")
@@ -204,7 +206,7 @@ impl Display {
             let mut info = MaybeUninit::uninit();
             check(
                 open(
-                    u32::from(xcb) | (u32::from(atw) << 1) | (u32::from(!ffr) << 2) | (u32::from(realtime) << 3),
+                    u32::from(xcb) | (u32::from(atw) << 1) | (u32::from(!ffr) << 2) | (u32::from(realtime) << 3) | (u32::from(additive) << 4),
                     if validate { &debug } else { ptr::null() },
                     &mut handle,
                     info.as_mut_ptr(),
@@ -216,6 +218,7 @@ impl Display {
                 replay: Default::default(),
                 handle,
                 atw,
+                additive,
                 ffr_available: ffr_state & 1 != 0,
                 ffr_enabled: ffr_state & 2 != 0,
                 hold_inputs: if atw {
@@ -277,6 +280,24 @@ impl Display {
             Ok(this)
         }
     }
+    pub fn ar_lease(&self) -> Result<(std::os::fd::OwnedFd, u32, u32)> {
+        use std::os::fd::BorrowedFd;
+        let mut connector = 0;
+        let mut refresh = 0;
+        unsafe {
+            let lease = self._lib.get::<unsafe extern "C" fn(Handle, *mut u32, *mut u32) -> i32>(
+                b"vultra_direct_ar_lease\0",
+            )?;
+            let fd = lease(self.handle, &mut connector, &mut refresh);
+            ensure!(fd >= 0, "no active Wayland DRM lease");
+            Ok((BorrowedFd::borrow_raw(fd).try_clone_to_owned()?, connector, refresh))
+        }
+    }
+
+    pub fn mirrored(&self) -> bool {
+        self.additive && self.info.eyes[0].viewport == self.info.eyes[1].viewport
+    }
+
     pub fn haptic(&self, hand: usize, amplitude: f32, milliseconds: u32) -> bool {
         unsafe { (self.haptic)(self.handle, hand as u32, amplitude, milliseconds) != 0 }
     }

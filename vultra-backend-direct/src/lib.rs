@@ -609,6 +609,7 @@ pub struct DirectRenderer {
     indices: Buffer,
     grids: [OpticalGrid; 2],
     panorama_uv_step: [[f32; 2]; 2],
+    mirrored: bool,
     scene_optimizations: bool,
     panel_ranges: Option<[optical_indices::PanelRows; 2]>,
     columns: Option<optical_columns::Columns>,
@@ -780,6 +781,7 @@ impl DirectRenderer {
             indices,
             grids,
             panorama_uv_step,
+            mirrored: false,
             scene_optimizations: std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
             panel_ranges,
@@ -868,6 +870,9 @@ impl DirectRenderer {
         let mut camera_window = [None; 2];
         let mut covers: [Vec<(usize, vk::Rect2D)>; 2] = Default::default();
         for (eye_index, (eye, regions)) in eyes.iter().zip(regions).enumerate() {
+            if self.mirrored && eye_index == 1 {
+                break;
+            }
             let area = eye.viewport;
             let allow_cores = self.graphics.pipelines[0][0] != vk::Pipeline::null() && projections.is_none();
             let draws = &mut plans[eye_index];

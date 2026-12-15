@@ -22,6 +22,25 @@ compiler validates optical materials against the decoded texture before startup.
 Use the system panel or send `SetAetherPreset` with `xr-shellctl` on the scene
 socket to switch themes. The QSP1 camera configuration enables Lingtou.
 
+## Optical desktop on XREAL Air 2 and RayNeo Air 3
+
+Use the host build of `libvultra-direct.so` with the Xreal Air and RayNeo
+HID drivers. Run `xr-shell-ar` from the logged-in desktop. This starts
+`xr-shell-direct --target ar-window`, the Dock and the system panel on a private
+socket. F12 recenters horizontal gaze and Escape closes the session. Tracking
+is orientation only. The optics use nominal angles, without individual lens calibration.
+
+Select the transport on the glasses before starting. At 1920×1080 the bridge
+duplicates a single centered view. At 3840×1080 each eye gets its own 1920×1080
+viewport. The X11 or Xwayland output must be active at native size. If several
+outputs match, set `XRT_COMPOSITOR_XCB_DISPLAY` to the RandR output index.
+The desktop uses additive Jingtou with a black background in both modes.
+
+`xr-shell-ar --lease CONNECTOR` explicitly selects `--target ar-dp`. It requires
+an offered Wayland DRM lease, a non-desktop connector, and matching progressive
+SBS timing. Missing grants and mode mismatches end startup. A fullscreen
+window does not validate exclusive scanout.
+
 ## Continuous WiVRn host encoding
 
 Enable the `vaapi` crate feature on `vultra-backend-wivrn`. Building needs

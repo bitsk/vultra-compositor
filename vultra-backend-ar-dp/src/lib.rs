@@ -15,12 +15,14 @@ use vultra_backend_direct::{AetherPreset, AetherUniformBlock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
+    Hz60,
     Hz90,
     Hz120,
 }
 impl Refresh {
     fn hertz(self) -> u32 {
         match self {
+            Self::Hz60 => 60,
             Self::Hz90 => 90,
             Self::Hz120 => 120,
         }
@@ -79,6 +81,39 @@ fn select_mode(
 }
 
 impl ArDisplay {
+    /// Validate the broker grant against the mode actually selected by Vulkan.
+    pub fn from_direct(display: &vultra_backend_direct::Display) -> Result<Self> {
+        let (lease, connector, mhz) = display.ar_lease()?;
+        let refresh = match (mhz + 500) / 1000 {
+            60 => Refresh::Hz60,
+            90 => Refresh::Hz90,
+            120 => Refresh::Hz120,
+            other => anyhow::bail!("unsupported AR refresh {other} Hz"),
+        };
+        let eye = display.info.eyes[0];
+        let [left, right, up, down] = eye.tan_fov.map(|v| v.atan().to_degrees());
+        let optics = Optics {
+            horizontal_degrees: [left, right],
+            vertical: FieldOfView::degrees(f64::from((up - down).abs())).map_err(anyhow::Error::msg)?,
+        };
+        let tracking = if display.info.position_tracking_supported != 0 {
+            TrackingDof::Six
+        } else {
+            TrackingDof::Three
+        };
+        let output = Self::from_lease(
+            lease, connector, [eye.viewport[2], eye.viewport[3]], refresh, optics,
+            tracking, vec![Input::HostKeyboardPointer],
+        )?;
+        ensure!(
+            output.mode.eye_viewports == display.info.eyes.map(|e| e.viewport)
+                && output.mode.panel_size == [display.info.extent.width, display.info.extent.height]
+                && output.mode.refresh_millihz.abs_diff(mhz) <= 100,
+            "DRM and Vulkan disagree on the stereo mode"
+        );
+        Ok(output)
+    }
+
     /// `lease` is transferred by the desktop's DRM lease broker for this connector.
     pub fn from_lease(
         lease: OwnedFd,
