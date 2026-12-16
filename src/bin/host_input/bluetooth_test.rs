@@ -46,6 +46,9 @@ fn bluetooth_seat_reaches_wayland_client() -> Result<()> {
     let mut mapped = None;
     let mut clicked = None;
     let mut typed = false;
+    let dialog = std::env::var_os("XR_HID_TEST_DIALOG").is_some();
+    let mut returned = false;
+    let mut owner = None;
     while start.elapsed() < Duration::from_secs(20) {
         desktop.tick()?;
         desktop.observe_horizon_head(eye, orientation);
@@ -56,7 +59,25 @@ fn bluetooth_seat_reaches_wayland_client() -> Result<()> {
                 emit(1, 30, 0)?;
                 typed = true;
             }
-        } else if let Some(pos) = desktop.snapshot()["windows"][0]["position_m"].as_array() {
+        } else {
+            let snapshot = desktop.snapshot();
+            let Some(target) = snapshot["windows"].as_array().unwrap().iter().find(|w| {
+                w["mapped"] == true
+                    && w["focused"] == true
+                    && snapshot["focus_applied"] == true
+                    && (!dialog || w["parent_surface_id"].is_string())
+            }) else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            if dialog {
+                ensure!(
+                    target["window_controls"] == false,
+                    "dialog has independent controls"
+                );
+                owner = target["parent_surface_id"].as_str().map(str::to_owned);
+            }
+            let pos = target["position_m"].as_array().unwrap();
             if mapped.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(800) {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
@@ -72,7 +93,25 @@ fn bluetooth_seat_reaches_wayland_client() -> Result<()> {
             clicked = Some(Instant::now());
         }
         seat.poll(&mut desktop, Some((eye, orientation)))?;
+        if dialog && !returned && runtime.join("dialog-input").is_file() {
+            ensure!(typed, "unexpected dialog input");
+            emit(1, 1, 1)?;
+            emit(1, 1, 0)?;
+            returned = true;
+        }
         if runtime.join("input-received").is_file() {
+            if dialog {
+                let snapshot = desktop.snapshot();
+                if !returned
+                    || snapshot["focus_applied"] != true
+                    || !snapshot["windows"].as_array().unwrap().iter().any(|w| {
+                        w["focused"] == true && w["surface_id"].as_str() == owner.as_deref()
+                    })
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            }
             ensure!(
                 clicked.is_some() && typed,
                 "unexpected client acknowledgement"
@@ -82,7 +121,7 @@ fn bluetooth_seat_reaches_wayland_client() -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
     bail!(
-        "Wayland client timed out (clicked={}, typed={typed})",
+        "Wayland client timed out (clicked={}, typed={typed}, returned={returned}, owner={owner:?})",
         clicked.is_some()
     )
 }
