@@ -27,7 +27,7 @@ socket to switch themes. The QSP1 camera configuration enables Lingtou.
 Use the host build of `libvultra-direct.so` with the Xreal Air and RayNeo
 HID drivers. Run `xr-shell-ar` from the logged-in desktop. This starts
 `xr-shell-direct --target ar-window`, the Dock and the system panel on a private
-socket. F12 recenters horizontal gaze and Escape closes the session. Tracking
+socket. F12 recenters horizontal gaze, Escape navigates back and F10 closes the session. Tracking
 is orientation only. The optics use nominal angles, without individual lens calibration.
 
 Select the transport on the glasses before starting. At 1920×1080 the bridge

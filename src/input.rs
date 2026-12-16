@@ -662,7 +662,7 @@ impl Input {
             if !menu {
                 self.require_menu_release[hand] = false;
             }
-            if menu && !self.menu_pressed[hand] && !self.require_menu_release[hand] {
+            if menu && !menu_cancelled && !self.menu_pressed[hand] && !self.require_menu_release[hand] {
                 for other in 0..2 {
                     self.cancelled[other] |= desktop.has_pointer_capture(SOURCES[other]);
                 }

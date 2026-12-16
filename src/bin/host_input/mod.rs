@@ -353,9 +353,9 @@ impl HostInput {
             return Ok(());
         }
         *bits ^= mask;
-        if self.glasses && matches!(evdev, 1 | 88) {
+        if self.glasses && matches!(evdev, 68 | 88) {
             if pressed {
-                if evdev == 1 {
+                if evdev == 68 {
                     self.shortcut = Some(GlassesKey::Exit);
                 } else if self.shortcut.is_none() {
                     self.angles = [0.; 2];
@@ -566,6 +566,13 @@ mod tests {
         input.connection.get_input_focus()?.reply()?;
         input.poll(&mut desktop, pose, fov)?;
         assert_eq!(input.keys, [0; 32]);
+        input.enable_glasses_keys();
+        for pressed in [true, false] {
+            input.key(&mut desktop, 8 + 1, pressed)?;
+        }
+        assert!(input.take_shortcut().is_none());
+        input.key(&mut desktop, 8 + 68, true)?;
+        assert!(matches!(input.take_shortcut(), Some(GlassesKey::Exit)));
         drop(input);
         assert_eq!(grab_elsewhere()?, GrabStatus::SUCCESS);
         drop(desktop);

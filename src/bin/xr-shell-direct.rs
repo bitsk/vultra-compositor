@@ -259,7 +259,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         let window = display.xcb_window()?;
         let mut input = HostInput::attach(window)?;
         if o.ar {
-            eprintln!("AR_WINDOW id={window} recenter=F12 exit=Escape");
+            eprintln!("AR_WINDOW id={window} recenter=F12 back=Escape exit=F10");
             input.enable_glasses_keys();
         }
         Some(input)
@@ -335,6 +335,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
         );
     }
     let mut d = desktop(&o, feedback, &supported)?;
+    d.set_panel_field(host_fov)?;
     d.density = capability.desktop_density(display.info.eyes[0].viewport[2]);
     if let Some(output) = companion.display() {
         output.configure_layout(&mut d)?;

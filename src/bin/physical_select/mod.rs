@@ -163,14 +163,16 @@ impl Seat {
         }
         if let Some((side, summon)) = menu {
             for (i, hand) in self.hands.iter_mut().enumerate() {
-                desktop.cancel_pointer(SOURCES[i], "controller back");
+                if summon || desktop.physical_approval_pending() {
+                    desktop.cancel_pointer(SOURCES[i], "controller back");
+                }
                 hand.buttons.cancel();
             }
             if !desktop.physical_approval_pending() {
                 let action = if summon {
                     pulse((side, 0.35, 20));
                     desktop.summon_agent()
-                } else if desktop.toggle_immersive_menu()? { Ok(()) } else { desktop.controller_back().map(|_| ()) };
+                } else { desktop.controller_back() };
                 if let Err(e) = action {
                     eprintln!("DIRECT_BACK_ERROR {e:#}");
                 }

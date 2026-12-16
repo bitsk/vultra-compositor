@@ -111,7 +111,7 @@ fn produce(
         d.set_xr_focus(true);
     }
     let half = fov[0] * 0.5;
-    d.observe_view_bounds([-half, half])?;
+    d.set_panel_field(fov)?;
     d.set_ui_anchor(Some([0.; 3]));
     let mut hid=(!o.xcb && o.replay.is_none()).then(host_input::bluetooth::Seat::open).transpose()?;
     let mut physical = physical_select::Seat::default();
