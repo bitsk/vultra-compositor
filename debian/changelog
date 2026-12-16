@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen44) unstable; urgency=medium
+
+  * Keep the desktop running when a panel exits between input samples.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 18:29:06 +0800
+
 xr-shell (0.3.28+lumen43) unstable; urgency=medium
 
   * Use parent-relative dialogs and validate input through Wayland and Xwayland.
