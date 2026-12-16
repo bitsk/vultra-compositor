@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen45) unstable; urgency=medium
+
+  * Use the full optical mesh for every regular-panel history band with opaque surfaces.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 23:37:30 +0800
+
 xr-shell (0.3.28+lumen44) unstable; urgency=medium
 
   * Keep the desktop running when a panel exits between input samples.

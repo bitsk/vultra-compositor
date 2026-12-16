@@ -869,12 +869,19 @@ impl DirectRenderer {
         let mut plans: [Vec<OpticalDraw>; 2] = Default::default();
         let mut camera_window = [None; 2];
         let mut covers: [Vec<(usize, vk::Rect2D)>; 2] = Default::default();
+        // A regular panel has a full native mesh, including the black lens
+        // margins. Keep it for every ATW band. Selecting the depth pass only
+        // where a band intersects an opaque core switches to the trimmed mesh
+        // and leaves peripheral tiles dependent on a partial attachment clear.
+        // Solid regions still participate in colour specialization and culling.
+        let allow_cores = self.panel_ranges.is_none()
+            && self.graphics.pipelines[0][0] != vk::Pipeline::null()
+            && projections.is_none();
         for (eye_index, (eye, regions)) in eyes.iter().zip(regions).enumerate() {
             if self.mirrored && eye_index == 1 {
                 break;
             }
             let area = eye.viewport;
-            let allow_cores = self.graphics.pipelines[0][0] != vk::Pipeline::null() && projections.is_none();
             let draws = &mut plans[eye_index];
             let grid = &self.grids[eye_index];
             let backdrop = projections.is_none()
@@ -1174,10 +1181,7 @@ impl DirectRenderer {
                     if let Some(rect) = solid {
                         covers[eye_index].push((draws.len(), rect));
                     }
-                    // Preserve the native overwrite render pass and its optical
-                    // sampling grid when depth is optional. The certified colour
-                    // pipeline overwrites the same interior in that pass.
-                    let core = if allow_cores && uncut && pipeline == 22 && self.panel_ranges.is_none() {
+                    let core = if allow_cores && uncut && pipeline == 22 {
                         solid.filter(|r| u64::from(r.extent.width) * u64::from(r.extent.height) >= 65536)
                             .map(|r| (r, first, count))
                     } else if allow_cores && uncut && pipeline == 10
@@ -1363,16 +1367,9 @@ impl DirectRenderer {
                    plan: &DrawPlan, begin: &impl Fn(bool), sky_only: bool) -> Result<VisibilityStats> {
         let bindings = &self.slots[slot].bindings;
         let mut stats = plan.stats;
-        let mut plans = plan.plans.clone();
+        let plans = plan.plans.clone();
         let camera_window = &plan.camera_window;
         let covers = &plan.covers;
-        if let Some(strip) = self.producer_clip {
-            for draw in plans.iter_mut().flatten() {
-                draw.core = draw.core.and_then(|(rect, first, count)| {
-                    Some((intersect_scissor(rect, strip)?, first, count))
-                });
-            }
-        }
         let device = &self.graphics.gpu.device;
         let layout = self.graphics.layout;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
