@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen46) unstable; urgency=medium
+
+  * Align ATW producer bands with the fragment density map at lens edges.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 23:49:04 +0800
+
 xr-shell (0.3.28+lumen45) unstable; urgency=medium
 
   * Use the full optical mesh for every regular-panel history band with opaque surfaces.

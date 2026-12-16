@@ -927,8 +927,9 @@ impl Backend {
                     } else if fast_entry && projections.is_none() && !camera_selected {
                         let ceiling = ((300_000_000 / physical.max(1) - 1) / 2).clamp(2, 24) as u32;
                         count.max(8.min(ceiling))
-                    } else { count }.min(side);
-                    let edges = self.band_budget.boundaries(count, side);
+                    } else { count };
+                    let edges = self.band_budget.boundaries(count, side, self.display.ffr_enabled);
+                    let count = edges.len() as u32 - 1;
                     self.atw.as_mut().unwrap().reserve(writable.expect("selected producer target"));
                     self.job = Some(SceneJob {
                         source,

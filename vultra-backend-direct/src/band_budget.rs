@@ -82,7 +82,13 @@ impl BandBudget {
 
     /// Equalize the measured producer work, keeping integer strips disjoint
     /// and completely covering the calibrated panel, including both ends.
-    pub fn boundaries(&self, count: u32, extent: u32) -> Vec<u32> {
+    pub fn boundaries(&self, count: u32, extent: u32, ffr: bool) -> Vec<u32> {
+        // The Direct density map uses full, half and quarter resolution.
+        // A cut inside a coarse fragment can carry colour across the lens
+        // margin when adjacent strips are rendered on separate scans.
+        let step = if ffr { 4 } else { 1 };
+        let cells = extent.div_ceil(step);
+        let count = count.min(cells);
         let fallback = self
             .densities
             .iter()
@@ -101,8 +107,9 @@ impl BandBudget {
                 cell += 1;
             }
             let pos = cell as f64 + (target - prefix as f64) / weights[cell] as f64;
-            let edge = (f64::from(extent) * pos / CELLS as f64).round() as u32;
-            edges.push(edge.clamp(edges[edges.len() - 1] + 1, extent - (count - band)));
+            let edge = (f64::from(extent) * pos / (CELLS as f64 * f64::from(step))).round() as u32;
+            let next = edges[edges.len() - 1] / step + 1;
+            edges.push(edge.clamp(next, cells - (count - band)) * step);
         }
         edges.push(extent);
         edges
@@ -171,14 +178,31 @@ mod tests {
         budget.completed(33, 1);
         budget.completed(2, 100_000_000);
         assert_eq!(budget.band_count(period, 40_000_000, true), busy);
-        let edges = budget.boundaries(busy, 1920);
+        let edges = budget.boundaries(busy, 1920, false);
         assert_eq!(edges.first(), Some(&0));
         assert_eq!(edges.last(), Some(&1920));
         assert!(edges.windows(2).all(|a| a[0] < a[1]));
         budget.densities.fill(40_000_000);
         budget.densities[12..20].fill(400_000_000);
-        let hot = budget.boundaries(busy, 1920);
+        let hot = budget.boundaries(busy, 1920, true);
         let mid = (busy / 2) as usize;
         assert!(hot[mid + 1] - hot[mid] < hot[1] - hot[0]);
+        assert!(hot.iter().all(|edge| edge % 4 == 0));
+    }
+
+    #[test]
+    fn foveated_bands_never_split_a_coarse_fragment() {
+        let budget = BandBudget::default();
+        // The last fragment can end at an unaligned physical edge.
+        assert_eq!(budget.boundaries(8, 11, true), [0, 4, 8, 11]);
+        assert_eq!(budget.boundaries(2, 2414, false), [0, 1207, 2414]);
+        assert_eq!(budget.boundaries(2, 2414, true), [0, 1208, 2414]);
+        for count in 2..=48 {
+            let edges = budget.boundaries(count, 1920, true);
+            assert_eq!(edges.len(), count as usize + 1);
+            assert_eq!(edges.first(), Some(&0));
+            assert_eq!(edges.last(), Some(&1920));
+            assert!(edges.windows(2).all(|w| w[0] % 4 == 0 && w[0] < w[1]));
+        }
     }
 }
