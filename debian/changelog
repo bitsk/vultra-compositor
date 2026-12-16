@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen42) unstable; urgency=medium
+
+  * Route controller Back and host Escape through the shared window manager.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 17:25:23 +0800
+
 xr-shell (0.3.28+lumen41) unstable; urgency=medium
 
   * Package the renderer with scannable phone pairing symbols.
