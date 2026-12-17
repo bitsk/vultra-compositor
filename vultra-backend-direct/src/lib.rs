@@ -12,7 +12,7 @@ mod optical_indices;
 mod optical_occlusion;
 mod optical_opaque;
 pub use backend::Backend;
-pub use native::{ControllerRay, Display};
+pub use native::{ControllerRay, Display, OpticalHand};
 mod optical_tiles;
 pub use optical_indices::OpticalIndices;
 mod projection;

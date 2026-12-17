@@ -2,12 +2,16 @@
 use super::controller_actions::{ButtonGate, SOURCES, route_pointer, route_stick, stick_curve};
 use anyhow::Result;
 use hyperspace_wm::desktop::Desktop;
-use vultra_backend_direct::{ControllerRay, Display};
+use vultra_backend_direct::Display;
+mod scroll;
+mod source;
+pub(crate) use source::{Input, Samples};
 
 #[derive(Default)]
 struct Hand {
     expires_ns: u64,
     buttons: ButtonGate,
+    scroll: scroll::Scroll,
     menu: MenuButton,
     last_hover: Option<(u64, String)>,
     modal: bool,
@@ -36,12 +40,11 @@ impl MenuButton {
 
 pub(super) type Pulse = (usize, f32, u32);
 
-pub(super) type Samples = [Option<ControllerRay>; 2];
-
 #[derive(Default)]
 pub(super) struct Seat {
     hands: [Hand; 2],
     attached: bool,
+    optical_producer: Option<u32>,
     last_scan: Option<u64>,
 }
 
@@ -102,23 +105,6 @@ impl Seat {
         desktop.set_ui_anchor(Some([0.; 3]));
     }
 
-    pub(super) fn poll(
-        &mut self,
-        display: &Display,
-        desktop: &mut Desktop,
-        head_valid: bool,
-    ) -> Result<()> {
-        let now = vultra_compositor::timeline::now() as u64;
-        let samples = std::array::from_fn(|i| {
-            head_valid
-                .then(|| display.controller_ray(i as u32))
-                .flatten()
-        });
-        self.poll_samples(desktop, now, samples, |(hand, amplitude, ms)| {
-            display.haptic(hand, amplitude, ms);
-        })
-    }
-
     pub(super) fn poll_samples(
         &mut self,
         desktop: &mut Desktop,
@@ -131,10 +117,23 @@ impl Seat {
             .replace(at)
             .map_or(0., |t| (at.saturating_sub(t) as f32 * 1e-9).min(0.1));
         let now = vultra_compositor::timeline::now() as u64;
+        let optical = match samples {
+            Samples::Hands(hands) => hands,
+            _ => [None; 2],
+        };
+        let producer = optical.iter().flatten().next().map(|h| h.producer_pid);
+        if producer != self.optical_producer {
+            for (hand, source) in self.hands.iter_mut().zip(SOURCES) {
+                desktop.cancel_pointer(source, "physical input source changed");
+                *hand = Hand::default();
+            }
+            self.optical_producer = producer;
+        }
+        let samples = samples.rays();
         let observed = samples.iter().flatten().count();
         let samples =
             samples.map(|sample| sample.filter(|r| desktop.focused && r.expires_ns > now));
-        let available = samples.iter().flatten().any(|r| r.controls_valid != 0);
+        let available = producer.is_none() && samples.iter().flatten().any(|r| r.controls_valid != 0);
         if available != self.attached {
             if available {
                 desktop.attach_trusted_controller_seat();
@@ -184,10 +183,39 @@ impl Seat {
                 continue;
             };
             let hand = &mut self.hands[i];
+            let source = SOURCES[i];
+            if let Some(optical) = optical[i] {
+                let busy = hand.buttons.owner.is_some() || desktop.has_pointer_capture(source);
+                match hand.scroll.sample(desktop, source, optical, at, busy) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        hand.buttons.cancel();
+                        continue;
+                    }
+                    Err(error) => {
+                        hand.scroll = scroll::Scroll::default();
+                        hand.buttons.cancel();
+                        eprintln!("DIRECT_SCROLL_ERROR hand={i} error={error:#}");
+                        continue;
+                    }
+                }
+                // Require an open hand at attach and between overlapping gestures.
+                // A held fist must never become a new drag when a pinch releases.
+                if hand.buttons.owner.is_none()
+                    && (hand.buttons.blocked[0] || hand.buttons.blocked[1])
+                    && (ray.trigger != 0. || ray.squeeze != 0.)
+                {
+                    continue;
+                }
+            }
             let values = if ray.controls_valid != 0 {
                 [
                     ray.trigger,
-                    ray.squeeze,
+                    if optical[i].is_some() && ray.trigger != 0. && hand.buttons.owner != Some(1) {
+                        0.
+                    } else {
+                        ray.squeeze
+                    },
                     f32::from(ray.secondary != 0),
                     f32::from(ray.thumb_click != 0),
                 ]
@@ -195,8 +223,10 @@ impl Seat {
                 [f32::NAN; 4]
             };
             let (channel, phase) = hand.buttons.sample(values);
+            if optical[i].is_some() && phase == "release" && (ray.trigger != 0. || ray.squeeze != 0.) {
+                hand.buttons.cancel();
+            }
             let modal = desktop.physical_approval_pending();
-            let source = SOURCES[i];
             let stick = if ray.stick_valid != 0 && !modal {
                 ray.stick
             } else {
@@ -227,7 +257,7 @@ impl Seat {
                     Some((0.16, 10))
                 } else { None };
                 let client = desktop.take_application_feedback(source);
-                if let Some((amp, ms)) = feedback.or(client) {
+                if let Some((amp, ms)) = feedback.or(client).filter(|_| optical[i].is_none()) {
                     pulse((i, amp, ms as u32));
                 }
                 if hand.last_hover.as_ref() != desktop.hovered_control(source) {
@@ -292,4 +322,74 @@ mod tests {
         assert_eq!(key.sample(true, 600_000_500), None);
         assert_eq!(key.sample(false, 800_000_500), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn optical_pinch_routes_only_after_neutral_and_cancels_on_loss_or_handoff() -> Result<()> {
+    use hyperspace_scene::spatial::{dot, scale, sub};
+    use vultra_backend_direct::{ControllerRay, OpticalHand};
+    let dir = std::env::temp_dir().join(format!("xr-optical-{}", std::process::id()));
+    let mut desktop = Desktop::new(&dir.join("shell.sock"), false)?;
+    desktop.use_direct_shell_panels();
+    let eye = [0., 1.5, 0.];
+    desktop.set_xr_focus(true);
+    desktop.set_ui_anchor(Some([0.; 3]));
+    desktop.observe_horizon_head(eye, [0., 0., 0., 1.]);
+    desktop.set_opaque_session(Some(17));
+    assert!(desktop.toggle_immersive_menu()?);
+    desktop.tick()?;
+    let panel = desktop
+        .panel_poses()
+        .into_iter()
+        .find(|g| g.frame.logical == [520., 104.])
+        .expect("system menu");
+    let delta = sub(panel.frame.point([136., 52.], 0.), eye);
+    let direction = scale(delta, dot(delta, delta).sqrt().recip());
+    let mut seat = Seat::default();
+    let mut send = |desktop: &mut Desktop, pid: u32, pinch: bool, middle: f32| -> Result<bool> {
+        let at = vultra_compositor::timeline::now() as u64;
+        let ray = ControllerRay {
+            received_ns: at,
+            expires_ns: at + 100_000_000,
+            controls_valid: 1,
+            trigger: f32::from(pinch),
+            origin: eye,
+            direction,
+            ..ControllerRay::default()
+        };
+        let hand = OpticalHand {
+            ray,
+            producer_pid: pid,
+            thumb_index: 0.8,
+            thumb_middle: middle,
+        };
+        seat.poll_samples(
+            desktop,
+            at,
+            Samples::Hands([None, (pid != 0).then_some(hand)]),
+            |_| panic!("optical haptic"),
+        )?;
+        Ok(desktop.has_pointer_capture(SOURCES[1]))
+    };
+    assert!(!send(&mut desktop, 1, true, 0.9)?);
+    assert!(!send(&mut desktop, 1, false, 0.9)?);
+    assert!(send(&mut desktop, 1, true, 0.9)?);
+    assert!(!send(&mut desktop, 0, false, 0.9)?);
+    assert!(!send(&mut desktop, 1, true, 0.9)?);
+    assert!(!send(&mut desktop, 1, false, 0.9)?);
+    assert!(send(&mut desktop, 1, true, 0.9)?);
+    assert!(!send(&mut desktop, 2, true, 0.9)?);
+    assert!(!send(&mut desktop, 2, false, 0.9)?);
+    assert!(!send(&mut desktop, 2, false, 0.2)?);
+    assert!(!send(&mut desktop, 2, true, 0.2)?);
+    assert!(!send(&mut desktop, 2, true, 0.9)?);
+    assert!(!send(&mut desktop, 2, false, 0.9)?);
+    assert_eq!(desktop.exit_session, None);
+    assert!(send(&mut desktop, 2, true, 0.9)?);
+    assert!(!send(&mut desktop, 2, false, 0.9)?);
+    assert_eq!(desktop.exit_session, Some(17));
+    drop(desktop);
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }

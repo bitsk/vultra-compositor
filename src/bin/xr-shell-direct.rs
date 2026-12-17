@@ -383,6 +383,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     d.set_ui_anchor(Some([0.; 3]));
     let mut hid=(!o.xcb && o.replay.is_none()).then(host_input::bluetooth::Seat::open).transpose()?;
     let mut physical = physical_select::Seat::default();
+    let mut devices = physical_select::Input::open(!o.xcb && o.replay.is_none() && !o.ar)?;
     let mut home = physical_select::Home::default();
     let mut last = Instant::now();
     let mut last_tracked = last;
@@ -415,6 +416,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                 d.invalidate_horizon_head();
             }
             if let Some(hid)=&mut hid {hid.poll(&mut d,backend.last_head)?;}
+            let mut rays = [None; 2];
             if let Some(host) = &mut host {
                 host.poll(&mut d, backend.last_head, host_fov)?;
                 match host.take_shortcut() {
@@ -433,7 +435,12 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
                     None => {}
                 }
             } else {
-                physical.poll(&display, &mut d, backend.last_head.is_some())?;
+                let at = vultra_compositor::timeline::now() as u64;
+                let samples = devices.poll(&display, &mut backend, at)?;
+                rays = samples.rays();
+                physical.poll_samples(&mut d, at, samples, |(hand, amplitude, ms)| {
+                    display.haptic(hand, amplitude, ms);
+                })?;
             }
             let changed = d
                 .panels(xr_shell_raster::rasterize, false)?
@@ -480,7 +487,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             }
             backend.controller_visuals = d.controller_visuals;
             backend.controller_hits = std::array::from_fn(|i| {
-                let ray = display.controller_ray(i as u32)?;
+                let ray = rays[i]?;
                 d.ray_feedback(ray.origin, ray.direction, ["controller_ray:left","controller_ray:right"][i])
             });
             backend.prepare_scan(d.focus_quad_window(), true, backend.frames);

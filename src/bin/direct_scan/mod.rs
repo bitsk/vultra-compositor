@@ -16,7 +16,7 @@ use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage};
 struct PhysicalInput {
     at: u64,
     origin: u64,
-    rays: physical_select::Samples,
+    samples: physical_select::Samples,
 }
 
 struct Feedback {
@@ -147,10 +147,10 @@ fn produce(
                     origin = sample.origin;
                     origin_changed = true;
                 }
-                physical.poll_samples(&mut d, sample.at, sample.rays, |pulse| {
+                physical.poll_samples(&mut d, sample.at, sample.samples, |pulse| {
                     let _ = pulses.try_send(pulse);
                 })?;
-                rays = sample.rays;
+                rays = sample.samples.rays();
             }
         } else if fb.is_none() {
             std::thread::park();
@@ -293,6 +293,7 @@ pub(super) fn run(
     let window = o.xcb.then(|| display.xcb_window()).transpose()?;
     let (requests, reader) = mpsc::sync_channel(1);
     let (input, batches) = mpsc::sync_channel(1);
+    let mut devices = physical_select::Input::open(!o.xcb && o.replay.is_none() && !o.ar)?;
     let (pulses, pulse_reader) = mpsc::sync_channel(8);
     let (writer, replies) = mpsc::sync_channel(1);
     std::thread::scope(|scope| -> Result<()> {
@@ -355,10 +356,10 @@ pub(super) fn run(
                     if inputs.len() >= 16 {
                         // A stalled WM must rearm on neutral before accepting another press.
                         inputs.clear();
-                        inputs.push(PhysicalInput { at, origin: home.count, rays: [None; 2] });
+                        inputs.push(PhysicalInput { at, origin: home.count, samples: physical_select::Samples::Inactive });
                     }
-                    let samples = std::array::from_fn(|i| backend.last_head.and_then(|_| display.controller_ray(i as u32)));
-                    inputs.push(PhysicalInput { at, origin: home.count, rays: samples });
+                    let samples = devices.poll(&display, &mut backend, at)?;
+                    inputs.push(PhysicalInput { at, origin: home.count, samples });
                     match input.try_send(std::mem::take(&mut inputs)) {
                         Ok(()) => worker.thread().unpark(),
                         Err(mpsc::TrySendError::Full(batch)) => inputs = batch,

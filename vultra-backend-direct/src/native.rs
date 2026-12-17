@@ -84,6 +84,16 @@ pub struct ControllerRay {
     pub stick_valid: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct OpticalHand {
+    pub ray: ControllerRay,
+    pub producer_pid: u32,
+    pub thumb_index: f32,
+    pub thumb_middle: f32,
+}
+
+type ReadHands = unsafe extern "C" fn(Handle, u32, *mut OpticalHand) -> i32;
 type Handle = *mut c_void;
 type Open = unsafe extern "C" fn(
     u32,
@@ -151,6 +161,7 @@ pub struct Display {
     haptic: unsafe extern "C" fn(Handle, u32, f32, u32) -> i32,
     read_home: unsafe extern "C" fn(Handle, u32, *mut u64, *mut u32) -> i32,
     recenter: unsafe extern "C" fn(Handle) -> i32,
+    read_hands: Option<ReadHands>,
     read_controller: unsafe extern "C" fn(Handle, u32, u32, *mut ControllerRay) -> i32,
     _lib: Library,
 }
@@ -190,6 +201,11 @@ impl Display {
             let recenter = *lib.get(b"vultra_direct_recenter\0")?;
             let haptic = *lib.get(b"vultra_direct_haptic\0")?;
             let read_controller = *lib.get(b"vultra_direct_read_controller_actions\0")?;
+            let read_hands = if !xcb && !additive && std::env::var_os("XR_HAND_STATE_SOCKET").is_some() {
+                Some(*lib.get(b"vultra_direct_read_hands\0").context("resolve configured optical hand source")?)
+            } else {
+                None
+            };
             let debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -247,6 +263,7 @@ impl Display {
                 read_home,
                 recenter,
                 read_controller,
+                read_hands,
                 _lib: lib,
             });
             let i = &this.info;
@@ -317,6 +334,14 @@ impl Display {
 
     pub fn recenter(&self) -> bool {
         unsafe { (self.recenter)(self.handle) == 1 }
+    }
+
+    pub fn optical_hands(&self) -> Result<[Option<OpticalHand>; 2]> {
+        let read = self.read_hands.context("optical tracking has no managed hand endpoint")?;
+        let mut samples = [OpticalHand::default(); 2];
+        let mask = unsafe { read(self.handle, size_of_val(&samples) as u32, samples.as_mut_ptr()) };
+        ensure!((0..=3).contains(&mask), "read Direct optical hands failed ({mask})");
+        Ok(std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(samples[i])))
     }
 
     pub fn controller_ray(&self, side: u32) -> Option<ControllerRay> {

@@ -50,6 +50,7 @@ pub struct Backend {
     controllers: Option<crate::controllers::Controllers>,
     atlas: Option<crate::atw::OpticalAtlas>,
     pub controller_visuals: u8,
+    pub optical_rays: Option<[Option<super::ControllerRay>; 2]>,
     replay_native_trace: Option<std::path::PathBuf>,
     trace_scan_cpu: bool,
     pub controller_hits: [Option<hyperspace_scene::spatial::RayFeedback>; 2],
@@ -204,7 +205,7 @@ impl Backend {
             } else {
                 None
             },
-            controllers, atlas, controller_visuals: 3, controller_hits: [None; 2], last_hand_mask: 0, replay_visuals: [None; 2],
+            controllers, atlas, controller_visuals: 3, optical_rays: None, controller_hits: [None; 2], last_hand_mask: 0, replay_visuals: [None; 2],
             atw,
             replay_native_trace: None,
             trace_scan_cpu: std::env::var("XR_SHELL_SCAN_CPU_TIMING").as_deref() == Ok("1"),
@@ -712,11 +713,15 @@ impl Backend {
             );
         }
         let mut scan_poses = poses;
+        // Optical aim uses the same calibrated beam and endpoint, without a controller body.
+        let visuals = if self.optical_rays.is_some() { self.controller_visuals & 2 } else { self.controller_visuals };
         let read_hands = || std::array::from_fn(|side| {
-            if pure || poses.is_none() || self.controllers.is_none() || self.controller_visuals == 0 { return None; }
+            if pure || poses.is_none() || self.controllers.is_none() || visuals == 0 { return None; }
             if self.display.isolated_replay() {
                 let now = timeline::now() as u64;
                 self.replay_visuals[side].filter(|r| r.received_ns <= now && now <= r.expires_ns)
+            } else if let Some(rays) = self.optical_rays {
+                rays[side].filter(|r| r.expires_ns > timeline::now() as u64)
             } else {
                 self.display.controller_ray(side as u32)
             }
@@ -1070,7 +1075,7 @@ impl Backend {
         let controller_eyes = scan_poses.map(|poses| self.eyes(poses));
         let draw_hands = || {
             if let (Some(controller), Some(eyes)) = (&self.controllers, &controller_eyes) {
-                controller.draw(device, f.cmd, eyes, &hands, query, self.controller_visuals, &self.controller_hits);
+                controller.draw(device, f.cmd, eyes, &hands, query, visuals, &self.controller_hits);
             }
         };
         unsafe { self.gpu.device.cmd_end_render_pass(f.cmd) };
@@ -1090,7 +1095,7 @@ impl Backend {
             // and clear its transient depth for late tracked geometry only.
             let controller = self.controllers.as_ref().unwrap();
             let area = controller.render_area(self.atlas.as_ref().unwrap(), controller_eyes.as_ref().unwrap(),
-                &hands, &self.controller_hits, self.controller_visuals);
+                &hands, &self.controller_hits, visuals);
             let info = vk::RenderPassBeginInfo::default().render_pass(controller.pass)
                 .framebuffer(self.display.controller_target(f.image_index)?).render_area(area).clear_values(&clear);
             unsafe {
@@ -1118,13 +1123,13 @@ impl Backend {
         }
         let end_hands_cpu = cpu();
         if query.is_some() {
-            self.controllers.as_mut().unwrap().submitted_queries(slot, visible_hands, self.controller_visuals);
+            self.controllers.as_mut().unwrap().submitted_queries(slot, visible_hands, visuals);
         }
         if visible_hands != self.last_hand_mask || (visible_hands != 0 && self.frames % 72 == 0) {
             eprintln!("DIRECT_CONTROLLERS frame={} hands={} visuals={} stereo={} path={} source={}",
-                f.id,visible_hands,self.controller_visuals, if visible_hands != 0 {2} else {0},
+                f.id,visible_hands,visuals, if visible_hands != 0 {2} else {0},
                 if warped.is_some() {"warp"} else {"native"},
-                if self.display.isolated_replay() {"isolated-replay"} else {"physical"});
+                if self.display.isolated_replay() {"isolated-replay"} else if self.optical_rays.is_some() {"hands"} else {"physical"});
             self.last_hand_mask = visible_hands;
         }
         if let Some(scan) = &scan {

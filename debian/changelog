@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen52) unstable; urgency=medium
+
+  * Route Direct hand gestures and arbitrate tracked controllers.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Thu, 17 Dec 2026 23:59:37 +0800
+
 xr-shell (0.3.28+lumen51) unstable; urgency=medium
 
   * Publish active eye viewports, display timing and linked package versions.
