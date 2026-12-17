@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen49) unstable; urgency=medium
+
+  * Rebuild Direct and desktop shells with shared scroll routing.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Thu, 17 Dec 2026 16:52:52 +0800
+
 xr-shell (0.3.28+lumen48) unstable; urgency=medium
 
   * Integrate WiVRn rendering, Aether and host input with the shared desktop.
