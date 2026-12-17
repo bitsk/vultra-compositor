@@ -91,6 +91,8 @@ pub struct OpticalHand {
     pub producer_pid: u32,
     pub thumb_index: f32,
     pub thumb_middle: f32,
+    pub index_tip: [f32; 3],
+    pub index_axis: [f32; 3],
 }
 
 type ReadHands = unsafe extern "C" fn(Handle, u32, *mut OpticalHand) -> i32;

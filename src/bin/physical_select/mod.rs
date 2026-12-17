@@ -3,6 +3,7 @@ use super::controller_actions::{ButtonGate, SOURCES, route_pointer, route_stick,
 use anyhow::Result;
 use hyperspace_wm::desktop::Desktop;
 use vultra_backend_direct::Display;
+mod palm;
 mod scroll;
 mod source;
 pub(crate) use source::{Input, Samples};
@@ -12,6 +13,8 @@ struct Hand {
     expires_ns: u64,
     buttons: ButtonGate,
     scroll: scroll::Scroll,
+    palm: palm::Palm,
+    poke: hyperspace_wm::desktop::ButtonPoke,
     menu: MenuButton,
     last_hover: Option<(u64, String)>,
     modal: bool,
@@ -185,6 +188,35 @@ impl Seat {
             let hand = &mut self.hands[i];
             let source = SOURCES[i];
             if let Some(optical) = optical[i] {
+                if i == 0 && hand.palm.sample(desktop.hand_menu_eye(), optical) {
+                    if let Err(error) = desktop.toggle_hand_menu() {
+                        eprintln!("DIRECT_PALM_MENU_ERROR {error:#}");
+                    }
+                    hand.buttons.cancel();
+                    hand.scroll = scroll::Scroll::default();
+                    continue;
+                }
+                if hand.buttons.owner.is_none() {
+                    let axis = if ray.trigger == 0. && optical.thumb_middle >= 0.48 {
+                        optical.index_axis
+                    } else {
+                        [0.; 3]
+                    };
+                    match desktop.poke_button(&mut hand.poke, source, optical.index_tip, axis) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            hand.buttons.cancel();
+                            hand.scroll = scroll::Scroll::default();
+                            continue;
+                        }
+                        Err(error) => {
+                            desktop.cancel_pointer(source, "fingertip route failed");
+                            *hand = Hand::default();
+                            eprintln!("DIRECT_POKE_ERROR hand={i} error={error:#}");
+                            continue;
+                        }
+                    }
+                }
                 let busy = hand.buttons.owner.is_some() || desktop.has_pointer_capture(source);
                 match hand.scroll.sample(desktop, source, optical, at, busy) {
                     Ok(false) => {}
@@ -363,6 +395,7 @@ fn optical_pinch_routes_only_after_neutral_and_cancels_on_loss_or_handoff() -> R
             producer_pid: pid,
             thumb_index: 0.8,
             thumb_middle: middle,
+            ..OpticalHand::default()
         };
         seat.poll_samples(
             desktop,
