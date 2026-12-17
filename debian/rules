@@ -31,3 +31,8 @@ override_dh_shlibdeps:
 
 override_dh_auto_build-indep:
 	@:
+
+override_dh_auto_install-arch:
+ifneq ($(XR_LINKED_COMPONENTS_FILE),)
+	install -Dm644 "$(XR_LINKED_COMPONENTS_FILE)" debian/xr-shell/usr/share/xr/linked-components.json
+endif

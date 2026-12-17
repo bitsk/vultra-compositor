@@ -88,6 +88,7 @@ pub struct Backend {
     changed: Instant,
     pub dim_environment: Option<bool>,
     stationary_anchor: Option<([Pose; 2], i64)>,
+    pub display_period_ns: i64,
     pub last_head: Option<([f32; 3], [f32; 4])>,
     still_glass: BTreeMap<String, (Frame, Instant)>,
     pub frames: u64,
@@ -239,6 +240,7 @@ impl Backend {
             changed: Instant::now(),
             dim_environment: None,
             stationary_anchor: None,
+            display_period_ns: 0,
             last_head: None,
             still_glass: BTreeMap::new(),
             frames: 0,
@@ -742,6 +744,7 @@ impl Backend {
             .as_ref()
             .map(|_| self.display.scanout())
             .transpose()?;
+        self.display_period_ns = scan.as_ref().map_or(f.period_ns, |s| s.physical_period_ns);
         if let Some(status) = &scan
             && status.gpu_valid != 0
         {

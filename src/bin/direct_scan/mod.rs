@@ -20,6 +20,7 @@ struct PhysicalInput {
 }
 
 struct Feedback {
+    display_period_ns: i64,
     menu: bool,
     opaque_session: Option<u64>,
     origin: u64,
@@ -97,6 +98,7 @@ fn produce(
     initial: Sky,
     fov: [f32; 2],
     density: hyperspace_scene::backend::DesktopDensity,
+    mut profile: DisplayProfile,
     requests: Receiver<Feedback>,
     input: Receiver<Vec<PhysicalInput>>,
     replies: SyncSender<Snapshot>,
@@ -154,6 +156,7 @@ fn produce(
             std::thread::park();
         }
         let Some(fb) = fb else { continue };
+        profile.publish(&mut d, fb.display_period_ns);
         let now = Instant::now();
         let dt = (now - last).as_secs_f32();
         last = now;
@@ -286,6 +289,7 @@ pub(super) fn run(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let density = backend.capabilities().desktop_density(display.info.eyes[0].viewport[2]);
+    let profile = DisplayProfile::new(&backend, &display)?;
     let window = o.xcb.then(|| display.xcb_window()).transpose()?;
     let (requests, reader) = mpsc::sync_channel(1);
     let (input, batches) = mpsc::sync_channel(1);
@@ -296,11 +300,12 @@ pub(super) fn run(
             .name("XR scene producer".into())
             .spawn_scoped(scope, || {
                 produce(
-                    &o, feedback, &supported, window, initial, fov, density, reader, batches, writer, pulses,
+                    &o, feedback, &supported, window, initial, fov, density, profile, reader, batches, writer, pulses,
                 )
             })?;
         // Start only the scan owner in FIFO. The producer inherits SCHED_OTHER.
         let tick = |backend: &Backend, origin, imports, settled_aether, menu| Feedback {
+            display_period_ns: backend.display_period_ns,
             menu,
             opaque_session: backend.opaque_session,
             origin,

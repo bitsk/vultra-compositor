@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen51) unstable; urgency=medium
+
+  * Publish active eye viewports, display timing and linked package versions.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Thu, 17 Dec 2026 20:50:18 +0800
+
 xr-shell (0.3.28+lumen50) unstable; urgency=medium
 
   * Track the updated spatial bridge source for standalone Aether presets.

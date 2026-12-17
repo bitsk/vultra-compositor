@@ -23,6 +23,37 @@ use std::{
 };
 use xr_component_ipc::{AetherPreset, AetherTheme};
 
+// Publish negotiated eye viewports and display timing, never a render-target
+// size or application frame rate. Serialize only when the display mode changes.
+struct DisplayProfile {
+    data: serde_json::Value,
+    period: i64,
+}
+
+impl DisplayProfile {
+    fn new(backend: &Backend, display: &Display) -> Result<Self> {
+        let mut data = serde_json::to_value(backend.capabilities())?;
+        data["eye_viewports_px"] = serde_json::json!(display.info.eyes.map(|eye| {
+            let [_, _, width, height] = eye.viewport;
+            [width, height]
+        }));
+        Ok(Self { data, period: -1 })
+    }
+
+    fn publish(&mut self, desktop: &mut Desktop, period: i64) {
+        if self.period == period {
+            return;
+        }
+        self.period = period;
+        self.data["refresh_rate_hz"] = if period > 0 {
+            serde_json::json!(1_000_000_000.0 / period as f64)
+        } else {
+            serde_json::Value::Null
+        };
+        desktop.publish_device_profile(self.data.clone());
+    }
+}
+
 fn update_clients(streams: &mut DmabufStream, d: &mut Desktop) -> Result<()> {
     streams.poll_dmabuf()?;
     for (id, image) in d.take_dmabuf_imports() {
@@ -337,6 +368,8 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
     let mut d = desktop(&o, feedback, &supported)?;
     d.set_panel_field(host_fov)?;
     d.density = capability.desktop_density(display.info.eyes[0].viewport[2]);
+    let mut profile = DisplayProfile::new(&backend, &display)?;
+    profile.publish(&mut d, backend.display_period_ns);
     if let Some(output) = companion.display() {
         output.configure_layout(&mut d)?;
     } else {
@@ -456,6 +489,7 @@ fn run(o: Options, stats: Arc<vultra_gpu::ValidationStats>) -> Result<()> {
             } else {
                 backend.present(&scene)?;
             }
+            profile.publish(&mut d, backend.display_period_ns);
             if let Some(dim) = backend.dim_environment { d.set_passthrough_dim(dim); }
             if backend.aether_settled() { d.finish_aether_transition(d.aether_revision()); }
             d.observe_cognitive_avatar(backend.last_companion());
