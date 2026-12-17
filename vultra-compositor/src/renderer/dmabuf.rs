@@ -88,6 +88,10 @@ impl Drop for Image {
     }
 }
 impl Image {
+    pub(super) fn is_nv12(&self) -> bool {
+        self.chroma != vk::ImageView::null()
+    }
+
     fn new(gpu: &Rc<Gpu>, info: &vk::ImageCreateInfo, fourcc: u32) -> Result<Self> {
         Ok(Self {
             handle: unsafe { gpu.device.create_image(info, None) }
@@ -248,7 +252,7 @@ impl Image {
                     .pool_sizes(&[
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                            descriptor_count: 2,
+                            descriptor_count: 4,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -263,6 +267,22 @@ impl Image {
                     .set_layouts(&[r.descriptor_layout]),
             )?[0];
             r.bind_panel_image(self.descriptor, self.view);
+            let chroma = [vk::DescriptorImageInfo::default()
+                .sampler(r.atlas_sampler)
+                .image_view(if self.is_nv12() {
+                    self.chroma
+                } else {
+                    self.view
+                })
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            d.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&chroma)],
+                &[],
+            );
             Ok(())
         }
     }

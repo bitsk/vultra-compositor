@@ -7,6 +7,7 @@ use openxr as xr;
 use std::{io::Cursor, rc::Rc, sync::Arc};
 use vultra_gpu::{Buffer, Gpu};
 
+mod atlas_layout;
 mod companion;
 mod dmabuf;
 pub use dmabuf::{AlphaView, DmabufStream, SampledDmabuf, SuspendedBuffers};
@@ -173,6 +174,8 @@ pub struct Renderer {
     companion_draw: Option<companion::CompanionDraw>,
     companion_pose: Option<xr_agent_avatar::Presentation>,
     companion_tint: [f32; 3],
+    aether_images: Vec<PanoramaTexture>,
+    active_preset: xr_component_ipc::AetherPreset,
     deictic_rim: [f32; 2],
     #[cfg(feature = "input-avatars")]
     controllers: [Option<xr_input_avatars::Model>; 2],
@@ -201,10 +204,18 @@ pub struct Renderer {
     pending_readbacks: Option<Vec<Option<Buffer>>>,
     shaders: Vec<vk::ShaderModule>,
     yaw: f32,
+    sky_weights: [f32; 3],
+    sky_from: [f32; 3],
+    sky_to: [f32; 3],
+    sky_transition: Option<std::time::Instant>,
+    sky_yaw_offsets: [f32; 2],
+    sky_upload_bytes: u64,
+    sky_changes: u64,
     pub runtime_alpha_supported: bool,
     passthrough_requested: bool,
     passthrough_active: bool,
     atlas: Option<Atlas>,
+    atlas_dimension_limit: u32,
     atlas_upload: Option<AtlasUpload>,
     retired_atlas_staging: Option<Buffer>,
     atlas_entries: std::collections::BTreeMap<String, AtlasEntry>,
@@ -244,7 +255,10 @@ impl Renderer {
             retire_mono_ns: [0; 3],
             draw_spans: std::cell::RefCell::new(Vec::with_capacity(25)),
             panel_indices: panel_indices(gpu.clone())?,
-            dmabufs: DmabufStream::new(Rc::clone(&gpu), AlphaView::Srgb, false),
+            dmabufs: DmabufStream::new(Rc::clone(&gpu), AlphaView::Srgb, true),
+            atlas_dimension_limit: unsafe {
+                gpu.instance.get_physical_device_properties(gpu.physical)
+            }.limits.max_image_dimension2_d,
             gpu,
             eyes: Vec::new(),
             format,
@@ -269,6 +283,8 @@ impl Renderer {
             opaque_pipeline: vk::Pipeline::null(),
             companion_draw: None,
             companion_pose: None,
+            aether_images: Vec::new(),
+            active_preset: xr_component_ipc::AetherPreset::Qingkong,
             companion_tint: match environment.id.as_str() {
                 "liuxia" => [0.70, 0.42, 0.27],
                 "xingye" => [0.25, 0.34, 0.51],
@@ -300,6 +316,13 @@ impl Renderer {
             pending_readbacks: None,
             shaders: Vec::new(),
             yaw: environment.yaw,
+            sky_weights: [1., 0., 0.],
+            sky_from: [1., 0., 0.],
+            sky_to: [1., 0., 0.],
+            sky_transition: None,
+            sky_yaw_offsets: [0.; 2],
+            sky_upload_bytes: environment.rgba.len() as u64,
+            sky_changes: 0,
             runtime_alpha_supported: false,
             passthrough_requested: false,
             passthrough_active: false,
@@ -373,6 +396,81 @@ impl Renderer {
             r.eyes.push(eye);
         }
         Ok(r)
+    }
+
+    pub fn load_aether(&mut self, root: &std::path::Path, base: &Environment) -> Result<()> {
+        use crate::environment::verify_aether;
+        verify_aether(root, "qingkong", Some(base))?;
+        for (index, name) in ["liuxia", "xingye"].into_iter().enumerate() {
+            let env = Environment::load(&root.join(name).join("environment.json"))?;
+            verify_aether(root, name, Some(&env))?;
+            let mut panorama = PanoramaTexture::from_environment(Rc::clone(&self.gpu), env)?;
+            self.begin()?;
+            panorama.record_upload(self.cmd, 0)?;
+            self.submit()?;
+            panorama.retire_upload(0);
+            self.sky_upload_bytes += panorama.bytes_uploaded();
+            self.sky_yaw_offsets[index] = (panorama.yaw() - self.yaw) / std::f32::consts::TAU;
+            self.bind_sky(3 + index as u32, panorama.sampler(), panorama.view());
+            self.aether_images.push(panorama);
+        }
+        verify_aether(root, "lingtou", None)
+    }
+
+    pub fn aether_settled(&self) -> bool {
+        self.sky_transition.is_none()
+    }
+
+    pub fn select_aether(&mut self, preset: xr_component_ipc::AetherPreset) -> Result<()> {
+        use xr_component_ipc::AetherPreset as P;
+        if self.active_preset == preset {
+            return Ok(());
+        }
+        ensure!(
+            preset != P::Lingtou || self.runtime_alpha_supported,
+            "Lingtou requires OpenXR ALPHA_BLEND"
+        );
+        self.set_passthrough_visible(preset == P::Lingtou);
+        self.sky_changes += 1;
+        if preset != P::Lingtou {
+            self.sky_to = match preset {
+                P::Qingkong => [1., 0., 0.],
+                P::Liuxia => [0., 1., 0.],
+                P::Xingye => [0., 0., 1.],
+                _ => anyhow::bail!("unsupported panorama"),
+            };
+            self.sky_from = self.sky_weights;
+            self.sky_transition = (self.active_preset != P::Lingtou).then(std::time::Instant::now);
+        }
+        self.companion_tint = match preset {
+            P::Liuxia => [0.70, 0.42, 0.27],
+            P::Xingye => [0.25, 0.34, 0.51],
+            _ => [0.47, 0.66, 0.77],
+        };
+        self.active_preset = preset;
+        Ok(())
+    }
+
+    fn bind_sky(&self, binding: u32, sampler: vk::Sampler, view: vk::ImageView) {
+        let image = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        unsafe {
+            self.gpu.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&image)],
+                &[],
+            );
+        }
+    }
+
+    pub fn sky_status(&self) -> serde_json::Value {
+        serde_json::json!({"active": self.active_preset, "changes": self.sky_changes,
+                           "uploaded_bytes": self.sky_upload_bytes})
     }
 
     fn begin(&self) -> Result<()> {
@@ -558,6 +656,16 @@ impl Renderer {
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX),
                     vk::DescriptorSetLayoutBinding::default()
+                        .binding(3)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(4)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                    vk::DescriptorSetLayoutBinding::default()
                         .binding(2)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .descriptor_count(1)
@@ -571,7 +679,7 @@ impl Renderer {
                     .pool_sizes(&[
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                            descriptor_count: 2,
+                            descriptor_count: 4,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -585,18 +693,9 @@ impl Renderer {
                     .descriptor_pool(self.descriptor_pool)
                     .set_layouts(&[self.descriptor_layout]),
             )?[0];
-            let images = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(self.image_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            d.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&images)],
-                &[],
-            );
+            for binding in [0, 3, 4] {
+                self.bind_sky(binding, self.sampler, self.image_view);
+            }
         }
         Ok(())
     }
@@ -1031,7 +1130,17 @@ impl Renderer {
                 bytes,
             );
             if matches!(pass, DrawPass::All) && !skip_background {
+                let sky = [
+                    self.sky_weights[1],
+                    self.sky_weights[2],
+                    self.sky_yaw_offsets[0],
+                    self.sky_yaw_offsets[1],
+                ];
+                let weights = std::slice::from_raw_parts(sky.as_ptr().cast(), 16);
+                let stages = vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX;
+                d.cmd_push_constants(self.cmd, self.layout, stages, 48, weights);
                 d.cmd_draw(self.cmd, 3, 1, 0, 0);
+                d.cmd_push_constants(self.cmd, self.layout, stages, 48, &bytes[48..]);
             }
             record("background_and_setup");
             #[cfg(feature = "input-avatars")]
@@ -1253,6 +1362,20 @@ impl Renderer {
             self.pending_readbacks.is_none(),
             "previous stereo batch has not been retired"
         );
+        if let Some(start) = self.sky_transition {
+            let t = (start.elapsed().as_secs_f32() / 0.24).min(1.);
+            if t == 1. {
+                self.sky_weights = self.sky_to;
+                self.sky_transition = None;
+            } else {
+                let k = 1. - (1. + 8. * t) * (-8. * t).exp();
+                self.sky_weights = std::array::from_fn(|i| {
+                    self.sky_from[i] + k * (self.sky_to[i] - self.sky_from[i])
+                });
+            }
+        } else {
+            self.sky_weights = self.sky_to;
+        }
         self.draw_spans.borrow_mut().clear();
         self.retire_mono_ns = [0; 3];
         self.render_mono_ns = [0; 9];
@@ -2078,59 +2201,36 @@ impl Renderer {
     pub fn update_panels(&mut self, panels: &[hyperspace_scene::Panel]) -> Result<()> {
         let started = std::time::Instant::now();
         ensure!(panels.len() <= 2048, "draw item limit");
-        let width = panels
-            .iter()
-            .map(|p| align_tile(p.width + 32))
-            .max()
-            .unwrap_or(4)
-            .max(512)
-            .next_power_of_two()
-            .min(4096);
-        let mut packing = Vec::new();
-        let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
-        for p in panels {
-            if x + align_tile(p.width + 32) > width {
-                x = 0;
-                y += row;
-                row = 0;
+        let existing = self.atlas.as_ref().map(|a| (a.width, a.height));
+        let same_slots = panels.iter().all(|p| {
+            self.atlas_entries.get(&p.id).is_some_and(|e| e.size == (p.width, p.height))
+        });
+        let ((width, height), packing) = if let Some(extent) = existing.filter(|_| same_slots) {
+            (extent, panels.iter().map(|p| self.atlas_entries[&p.id].position).collect())
+        } else {
+            let sizes: Vec<_> = panels.iter().map(|p| (align_tile(p.width + 32), align_tile(p.height + 32))).collect();
+            atlas_layout::pack(&sizes, self.atlas_dimension_limit, existing)
+                .with_context(|| format!("{} padded panels exceed Vulkan atlas limit {}",
+                                         panels.len(), self.atlas_dimension_limit))?
+        };
+        let replace_image = existing != Some((width, height));
+        // An unsubmitted batch has no GPU contents that can be reused.
+        let full = replace_image || self.atlas_upload.is_some();
+        let layout_changed = replace_image || !same_slots || panels.len() != self.atlas_entries.len();
+        let mut changed = Vec::new();
+        for (i, p) in panels.iter().enumerate() {
+            let prior = self.atlas_entries.get(&p.id);
+            let same_location = !full && prior.is_some_and(|e|
+                e.size == (p.width, p.height) && e.position == packing[i]);
+            if !same_location || prior.is_some_and(|e| !Arc::ptr_eq(&e.pixels, &p.bgra)) {
+                changed.push((i, same_location));
             }
-            packing.push((x + 16, y + 16));
-            x += align_tile(p.width + 32);
-            row = row.max(align_tile(p.height + 32));
         }
-        let height = (y + row).max(32).next_power_of_two();
-        ensure!(height <= 8192, "spatial atlas capacity");
-        // A second update before a render replaces the pending batch with a
-        // complete snapshot; never lose a tile staged by the previous update.
-        let replace_image = self
-            .atlas
-            .as_ref()
-            .is_none_or(|a| a.width != width || a.height != height);
-        let full = self.atlas_upload.is_some()
-            || replace_image
-            || panels.len() != self.atlas_entries.len()
-            || panels.iter().zip(&packing).any(|(p, position)| {
-                self.atlas_entries
-                    .get(&p.id)
-                    .is_none_or(|e| e.size != (p.width, p.height) || e.position != *position)
-            });
-        let changed: Vec<_> = panels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                (full
-                    || self
-                        .atlas_entries
-                        .get(&p.id)
-                        .is_none_or(|e| !Arc::ptr_eq(&e.pixels, &p.bgra)))
-                .then_some(i)
-            })
-            .collect();
         if !changed.is_empty() || self.atlas.as_ref().is_none_or(|a| !a.initialized) {
             let mut regions = Vec::new();
-            for &i in &changed {
+            for &(i, same_location) in &changed {
                 let p = &panels[i];
-                if !full && let Some(damage) = &p.damage {
+                if same_location && let Some(damage) = &p.damage {
                     regions.extend(disjoint_regions(damage).into_iter().map(|rect| (i, rect)));
                 } else {
                     regions.push((i, [0, 0, p.width, p.height]));
@@ -2235,7 +2335,7 @@ impl Renderer {
                 );
             }
         } // unchanged textures require neither allocation nor a GPU upload
-        if full {
+        if layout_changed {
             self.uv_map.clear();
             for (p, (x, y)) in panels.iter().zip(&packing) {
                 self.uv_map.insert(
@@ -2266,7 +2366,7 @@ impl Renderer {
         } else {
             // The layout check above verified every entry. Only its pixel
             // snapshot can change until a panel moves within the atlas.
-            for i in changed {
+            for (i, _) in changed {
                 let panel = &panels[i];
                 self.atlas_entries.get_mut(&panel.id).unwrap().pixels = panel.bgra.clone();
             }
@@ -2324,7 +2424,7 @@ impl Renderer {
         for (i, p) in self.geometry.iter().enumerate() {
             let mut f = p.frame;
             f.position = crate::spatial::add(f.position, self.ui_offset);
-            let (descriptor, uv) = match &p.source {
+            let (descriptor, uv, sample_kind) = match &p.source {
                 SurfaceSource::ImportedBuffer(id) => {
                     let image = &self
                         .dmabufs
@@ -2336,7 +2436,11 @@ impl Renderer {
                     (
                         image.descriptor,
                         [0.5 / w, 0.5 / h, (w - 1.) / w, (h - 1.) / h],
+                        f32::from(image.is_nv12()),
                     )
+                }
+                SurfaceSource::AnalyticGlass if p.id == "host_pointer" => {
+                    (self.descriptor, [0.; 4], -1.)
                 }
                 SurfaceSource::PanelRaster
                 | SurfaceSource::AnalyticGlass
@@ -2346,6 +2450,7 @@ impl Renderer {
                         .uv_map
                         .get(&p.id)
                         .with_context(|| format!("draw image missing for {}", p.id))?,
+                    0.,
                 ),
             };
             if let Some(last) = self.draw_batches.last_mut()
@@ -2384,7 +2489,7 @@ impl Renderer {
                     3 => 0.002,
                     _ => 0.,
                 },
-                0.,
+                sample_kind,
             ]);
             values.extend_from_slice(&p.tint);
             values.extend_from_slice(&p.controls);

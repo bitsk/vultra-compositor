@@ -1092,6 +1092,7 @@ dependencies = [
 name = "vultra-compositor"
 version = "1.0.0"
 dependencies = [
+ "ag-xrui-schema",
  "anyhow",
  "ash",
  "hyperspace-scene",
