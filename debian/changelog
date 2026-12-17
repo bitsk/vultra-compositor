@@ -1,3 +1,9 @@
+xr-shell (0.3.28+lumen53) unstable; urgency=medium
+
+  * Support near touch and left palm menu activation.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Fri, 18 Dec 2026 00:05:47 +0800
+
 xr-shell (0.3.28+lumen52) unstable; urgency=medium
 
   * Route Direct hand gestures and arbitrate tracked controllers.
